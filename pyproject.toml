@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lun"
+version = "2.2.0"
+description = "LunBOT scripting language, async runtime, CLI, and Discord Components V2 plugin"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Sairi" }
+]
+keywords = ["discord", "discord.py", "components-v2", "dsl", "plugin", "bot", "lun"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+# Core runtime works with Python stdlib only
+dependencies = []
+
+[project.optional-dependencies]
+discord = [
+    "discord.py>=2.3.0",
+    "aiohttp>=3.9.0",
+    "python-dotenv>=1.0.0",
+]
+env = ["python-dotenv>=1.0.0"]
+all = [
+    "discord.py>=2.3.0",
+    "aiohttp>=3.9.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+lun = "lun.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Airi-official/lun"
+Repository = "https://github.com/Airi-official/lun"
+Issues = "https://github.com/Airi-official/lun/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lun"]
