@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import builtins
 import dataclasses
 import json
 import keyword
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .core import (
     AssignTarget,
@@ -40,7 +42,10 @@ from .core import (
 )
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TOKEN_LIKE_RE = re.compile(r"^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}$")
+
 _BIN_PREC: dict[str, int] = {
+    "??": 0,
     "or": 1,
     "and": 2,
     "==": 3,
@@ -50,17 +55,56 @@ _BIN_PREC: dict[str, int] = {
     "<=": 4,
     ">=": 4,
     "in": 4,
+    "not in": 4,
     "+": 5,
     "-": 5,
     "*": 6,
     "/": 6,
+    "//": 6,
     "%": 6,
+    "**": 7,
 }
+_RIGHT_ASSOC_OPS = frozenset({"**", "??"})
+
+_RESERVED_RUNTIME_NAMES = frozenset({
+    "asyncio",
+    "builtins",
+    "inspect",
+    "Path",
+    "SimpleNamespace",
+    "Interpreter",
+    "LunRuntimeError",
+    "lun_to_str",
+    "_interp",
+    "_LUN_MISSING",
+    "_LUN_RESERVED",
+    "main",
+})
 
 
-def _safe_mod_ident(module_path: str) -> str:
-    stem = Path(module_path.replace("\\", "/")).stem
-    cleaned = re.sub(r"\W+", "_", stem).strip("_")
+class TranspileError(Exception):
+    """Raised when transpilation, static checks, or generated Python compilation fail."""
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    severity: str  # "error" | "warning"
+    kind: str
+    message: str
+    scope: str = "<module>"
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "severity": self.severity,
+            "kind": self.kind,
+            "message": self.message,
+            "scope": self.scope,
+        }
+
+
+def _safe_mod_ident(module_path: str, *, is_file: bool = True) -> str:
+    raw = Path(module_path.replace("\\", "/")).stem if is_file else module_path
+    cleaned = re.sub(r"\W+", "_", raw).strip("_")
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"mod_{cleaned}"
     return cleaned
@@ -70,26 +114,135 @@ def _py_ident(name: str) -> str:
     return f"{name}_" if keyword.iskeyword(name) else name
 
 
-def _collect_scope_info(stmts: list[Any]) -> tuple[set[str], set[str]]:
-    """Collect (declared_vars, assigned_vars) directly in the current function scope."""
+def _is_safe_immutable_literal(node: Any) -> bool:
+    return isinstance(node, Literal) and (
+        node.value is None or isinstance(node.value, (bool, int, float, str))
+    )
+
+
+def _walk_expr_children(node: Any) -> Iterable[Any]:
+    if isinstance(node, TemplateExpr):
+        for kind, val in node.parts:
+            if kind == "expr":
+                yield val
+    elif isinstance(node, ListLiteral):
+        yield from node.elements
+    elif isinstance(node, DictLiteral):
+        for k, v in node.entries:
+            if not isinstance(k, str):
+                yield k
+            yield v
+    elif isinstance(node, Member):
+        yield node.obj
+    elif isinstance(node, Index):
+        yield node.obj
+        yield node.key
+    elif isinstance(node, Unary):
+        yield node.operand
+    elif isinstance(node, Binary):
+        yield node.left
+        yield node.right
+    elif isinstance(node, Call):
+        yield node.callee
+        yield from node.args
+
+
+def _collect_all_idents(stmts: list[Any]) -> set[str]:
+    """Collect every identifier across the AST so generated names never collide."""
+    names: set[str] = set()
+
+    def _visit_expr(node: Any) -> None:
+        if isinstance(node, Var):
+            names.add(node.name)
+        elif isinstance(node, FnExpr):
+            for p in node.params:
+                names.add(p.name)
+                if p.default is not None:
+                    _visit_expr(p.default)
+            _visit_stmts(node.body)
+        else:
+            for child in _walk_expr_children(node):
+                _visit_expr(child)
+
+    def _visit_stmts(nodes: list[Any]) -> None:
+        for node in nodes:
+            if isinstance(node, Use):
+                bind = node.alias or _safe_mod_ident(node.module, is_file=node.is_file)
+                names.add(bind)
+            elif isinstance(node, Let):
+                names.add(node.name)
+                _visit_expr(node.expr)
+            elif isinstance(node, AssignTarget):
+                _visit_expr(node.target)
+                _visit_expr(node.expr)
+            elif isinstance(node, CompoundAssign):
+                _visit_expr(node.target)
+                _visit_expr(node.expr)
+            elif isinstance(node, FnDef):
+                names.add(node.name)
+                for p in node.params:
+                    names.add(p.name)
+                    if p.default is not None:
+                        _visit_expr(p.default)
+                _visit_stmts(node.body)
+            elif isinstance(node, On):
+                for a in node.spec_args:
+                    _visit_expr(a)
+                for p in node.params:
+                    names.add(p.name)
+                    if p.default is not None:
+                        _visit_expr(p.default)
+                _visit_stmts(node.body)
+            elif isinstance(node, If):
+                _visit_expr(node.cond)
+                _visit_stmts(node.then_body)
+                _visit_stmts(node.else_body)
+            elif isinstance(node, While):
+                _visit_expr(node.cond)
+                _visit_stmts(node.body)
+            elif isinstance(node, ForIn):
+                names.update(node.var_names)
+                _visit_expr(node.iterable)
+                _visit_stmts(node.body)
+            elif isinstance(node, TryCatch):
+                _visit_stmts(node.try_body)
+                if node.err_name:
+                    names.add(node.err_name)
+                _visit_stmts(node.catch_body)
+            elif isinstance(node, (Return, Throw)):
+                if node.expr is not None:
+                    _visit_expr(node.expr)
+            elif isinstance(node, ExprStmt):
+                _visit_expr(node.expr)
+
+    _visit_stmts(stmts)
+    return names
+
+
+def _collect_scope_info(stmts: list[Any]) -> tuple[set[str], set[str], set[str]]:
+    """Collect (declared_vars, assigned_vars, const_vars) directly in the current scope."""
     declared: set[str] = set()
     assigned: set[str] = set()
+    consts: set[str] = set()
 
     def _walk(nodes: list[Any]) -> None:
         for node in nodes:
             if isinstance(node, Use):
-                bind = node.alias or (_safe_mod_ident(node.module) if node.is_file else node.module)
+                bind = node.alias or (
+                    _safe_mod_ident(node.module, is_file=node.is_file)
+                    if node.is_file or not _IDENT_RE.match(node.module)
+                    else node.module
+                )
                 declared.add(bind)
             elif isinstance(node, Let):
                 declared.add(node.name)
+                if getattr(node, "is_const", False):
+                    consts.add(node.name)
             elif isinstance(node, FnDef):
                 declared.add(node.name)
             elif isinstance(node, On):
                 continue
-            elif isinstance(node, AssignTarget):
-                if isinstance(node.target, Var):
-                    assigned.add(node.target.name)
-            elif isinstance(node, CompoundAssign):
+            elif isinstance(node, (AssignTarget, CompoundAssign)):
                 if isinstance(node.target, Var):
                     assigned.add(node.target.name)
             elif isinstance(node, ForIn):
@@ -107,32 +260,165 @@ def _collect_scope_info(stmts: list[Any]) -> tuple[set[str], set[str]]:
                 _walk(node.body)
 
     _walk(stmts)
-    return declared, assigned
+    return declared, assigned, consts
 
 
 def _contains_fn_expr(node: Any) -> bool:
     if isinstance(node, FnExpr):
         return True
-    if isinstance(node, TemplateExpr):
-        return any(_contains_fn_expr(v) for k, v in node.parts if k == "expr")
-    if isinstance(node, ListLiteral):
-        return any(_contains_fn_expr(e) for e in node.elements)
-    if isinstance(node, DictLiteral):
-        return any(_contains_fn_expr(v) for _, v in node.entries)
-    if isinstance(node, Member):
-        return _contains_fn_expr(node.obj)
-    if isinstance(node, Index):
-        return _contains_fn_expr(node.obj) or _contains_fn_expr(node.key)
-    if isinstance(node, Unary):
-        return _contains_fn_expr(node.operand)
-    if isinstance(node, Binary):
-        return _contains_fn_expr(node.left) or _contains_fn_expr(node.right)
-    if isinstance(node, Call):
-        return _contains_fn_expr(node.callee) or any(_contains_fn_expr(a) for a in node.args)
-    return False
+    return any(_contains_fn_expr(child) for child in _walk_expr_children(node))
 
 
-# ---------- 1. AST -> JSON ----------
+def _is_terminating_stmt(node: Any) -> bool:
+    return isinstance(node, (Return, Break, Continue, Throw))
+
+
+# ---------- 1. Static Analysis & Diagnostics ----------
+def analyze_ast(stmts: list[Any], *, source_name: str = "<input>") -> list[Diagnostic]:
+    """Run lightweight static checks on a parsed `.lun` AST."""
+    diags: list[Diagnostic] = []
+
+    def _check_params(params: list[Param], scope: str) -> set[str]:
+        seen: set[str] = set()
+        for p in params:
+            if p.name in seen:
+                diags.append(Diagnostic("error", "duplicate_param", f"Duplicate parameter '{p.name}'.", scope))
+            seen.add(p.name)
+            if p.default is not None:
+                _check_expr(p.default, scope, in_fn=True, loop_depth=0, const_scopes=[])
+        return seen
+
+    def _is_const_in_scopes(name: str, const_scopes: list[tuple[set[str], set[str]]]) -> bool:
+        for declared, consts in reversed(const_scopes):
+            if name in declared:
+                return name in consts
+        return False
+
+    def _check_expr(
+        node: Any,
+        scope: str,
+        *,
+        in_fn: bool,
+        loop_depth: int,
+        const_scopes: list[tuple[set[str], set[str]]],
+    ) -> None:
+        if isinstance(node, FnExpr):
+            fn_scope = f"{scope}::<fn>"
+            param_names = _check_params(node.params, fn_scope)
+            _check_block(node.body, fn_scope, in_fn=True, loop_depth=0, const_scopes=const_scopes, extra_declared=param_names)
+            return
+
+        if isinstance(node, Call) and isinstance(node.callee, Member) and node.callee.name == "start":
+            if node.args and isinstance(node.args[0], Literal) and isinstance(node.args[0].value, str):
+                token_str = node.args[0].value.strip()
+                if token_str and (_TOKEN_LIKE_RE.match(token_str) or len(token_str) >= 50):
+                    diags.append(
+                        Diagnostic(
+                            "warning",
+                            "hardcoded_secret",
+                            "Possible hardcoded token passed to .start(...). Use env.get('DISCORD_TOKEN') instead.",
+                            scope,
+                        )
+                    )
+
+        for child in _walk_expr_children(node):
+            _check_expr(child, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=const_scopes)
+
+    def _check_block(
+        nodes: list[Any],
+        scope: str,
+        *,
+        in_fn: bool,
+        loop_depth: int,
+        const_scopes: list[tuple[set[str], set[str]]],
+        extra_declared: set[str] | None = None,
+        is_new_scope: bool = True,
+    ) -> None:
+        if is_new_scope:
+            declared, _assigned, consts = _collect_scope_info(nodes)
+            if extra_declared:
+                declared = declared | extra_declared
+            cur_scopes = [*const_scopes, (declared, consts)]
+        else:
+            cur_scopes = const_scopes
+
+        seen_names: set[str] = set()
+        terminated = False
+        for node in nodes:
+            if terminated:
+                diags.append(
+                    Diagnostic("warning", "unreachable_code", f"Unreachable statement after control-flow exit ({type(node).__name__}).", scope)
+                )
+                terminated = False
+
+            if isinstance(node, Use):
+                bind = node.alias or _safe_mod_ident(node.module, is_file=node.is_file)
+                if bind in seen_names:
+                    diags.append(Diagnostic("warning", "duplicate_binding", f"Duplicate binding '{bind}' in same block.", scope))
+                seen_names.add(bind)
+            elif isinstance(node, Let):
+                if node.name in seen_names:
+                    diags.append(Diagnostic("warning", "duplicate_binding", f"Variable '{node.name}' redeclared in same block.", scope))
+                seen_names.add(node.name)
+                if node.name in _RESERVED_RUNTIME_NAMES or node.name.startswith("_lun_"):
+                    diags.append(Diagnostic("warning", "reserved_name", f"Identifier '{node.name}' uses a reserved transpiler name.", scope))
+                _check_expr(node.expr, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+            elif isinstance(node, (AssignTarget, CompoundAssign)):
+                if isinstance(node.target, Var) and _is_const_in_scopes(node.target.name, cur_scopes):
+                    diags.append(Diagnostic("error", "const_reassign", f"Cannot reassign const variable '{node.target.name}'.", scope))
+                _check_expr(node.target, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+                _check_expr(node.expr, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+            elif isinstance(node, FnDef):
+                fn_scope = f"{scope}::{node.name}" if scope != "<module>" else node.name
+                param_names = _check_params(node.params, fn_scope)
+                _check_block(node.body, fn_scope, in_fn=True, loop_depth=0, const_scopes=cur_scopes, extra_declared=param_names)
+            elif isinstance(node, On):
+                on_scope = f"on {node.target}.{node.event}"
+                for a in node.spec_args:
+                    _check_expr(a, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+                param_names = _check_params(node.params, on_scope)
+                _check_block(node.body, on_scope, in_fn=True, loop_depth=0, const_scopes=cur_scopes, extra_declared=param_names)
+            elif isinstance(node, Return):
+                if not in_fn:
+                    diags.append(Diagnostic("error", "invalid_return", "'return' cannot be used outside a function or 'on' handler.", scope))
+                if node.expr is not None:
+                    _check_expr(node.expr, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+            elif isinstance(node, (Break, Continue)):
+                if loop_depth <= 0:
+                    kw = "break" if isinstance(node, Break) else "continue"
+                    diags.append(Diagnostic("error", "invalid_loop_ctl", f"'{kw}' cannot be used outside a loop.", scope))
+            elif isinstance(node, Throw):
+                _check_expr(node.expr, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+            elif isinstance(node, If):
+                _check_expr(node.cond, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+                _check_block(node.then_body, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes, is_new_scope=False)
+                _check_block(node.else_body, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes, is_new_scope=False)
+            elif isinstance(node, While):
+                _check_expr(node.cond, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+                _check_block(node.body, scope, in_fn=in_fn, loop_depth=loop_depth + 1, const_scopes=cur_scopes, is_new_scope=False)
+            elif isinstance(node, ForIn):
+                _check_expr(node.iterable, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+                _check_block(node.body, scope, in_fn=in_fn, loop_depth=loop_depth + 1, const_scopes=cur_scopes, is_new_scope=False)
+            elif isinstance(node, TryCatch):
+                _check_block(node.try_body, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes, is_new_scope=False)
+                _check_block(node.catch_body, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes, is_new_scope=False)
+            elif isinstance(node, ExprStmt):
+                _check_expr(node.expr, scope, in_fn=in_fn, loop_depth=loop_depth, const_scopes=cur_scopes)
+
+            if _is_terminating_stmt(node):
+                terminated = True
+
+    _check_block(stmts, source_name, in_fn=False, loop_depth=0, const_scopes=[])
+    return diags
+
+
+def analyze_source(source: str, *, source_name: str = "<input>") -> list[Diagnostic]:
+    """Parse and statically analyze `.lun` source code."""
+    stmts = Parser(tokenize(source)).parse()
+    return analyze_ast(stmts, source_name=source_name)
+
+
+# ---------- 2. AST -> JSON ----------
 def _ast_to_dict(node: Any) -> Any:
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
         data: dict[str, Any] = {"_type": type(node).__name__}
@@ -144,34 +430,108 @@ def _ast_to_dict(node: Any) -> Any:
     return node
 
 
-def to_ast_json(source: str) -> str:
+def _ast_stats(stmts: list[Any]) -> dict[str, int]:
+    counts: dict[str, int] = {"statements": len(stmts)}
+
+    def _visit(node: Any) -> None:
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            tname = type(node).__name__
+            counts[tname] = counts.get(tname, 0) + 1
+            for f in dataclasses.fields(node):
+                _visit(getattr(node, f.name))
+        elif isinstance(node, (list, tuple)):
+            for x in node:
+                _visit(x)
+
+    for s in stmts:
+        _visit(s)
+    return counts
+
+
+def to_ast_json(
+    source: str,
+    *,
+    compact: bool = False,
+    include_stats: bool = False,
+) -> str:
     stmts = Parser(tokenize(source)).parse()
-    return json.dumps([_ast_to_dict(s) for s in stmts], ensure_ascii=False, indent=2)
+    ast_data = [_ast_to_dict(s) for s in stmts]
+    payload: Any = {"stats": _ast_stats(stmts), "ast": ast_data} if include_stats else ast_data
+    if compact:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-# ---------- 2. AST -> Async Python ----------
+# ---------- 3. AST -> Async Python ----------
 class PythonTranspiler:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        source_name: str | None = None,
+        plugin_dirs: Iterable[str | Path] | None = None,
+        standalone: bool = True,
+    ) -> None:
+        self.source_name = source_name
+        self.plugin_dirs = [str(Path(d)) for d in plugin_dirs] if plugin_dirs else []
+        self.standalone = standalone
         self._fn_counter = 0
+        self._tmp_counter = 0
+        self._used_idents: set[str] = set()
         self._hoisted_stack: list[list[str]] = [[]]
         self._scope_stack: list[set[str]] = []
 
     def _next_fn(self) -> str:
-        self._fn_counter += 1
-        return f"_lun_fn_{self._fn_counter}"
+        while True:
+            self._fn_counter += 1
+            candidate = f"_lun_fn_{self._fn_counter}"
+            if candidate not in self._used_idents:
+                self._used_idents.add(candidate)
+                return candidate
 
-    def _emit_params(self, params: list[Param]) -> str:
+    def _next_tmp(self) -> str:
+        while True:
+            self._tmp_counter += 1
+            candidate = f"_lun_tmp_{self._tmp_counter}"
+            if candidate not in self._used_idents:
+                self._used_idents.add(candidate)
+                return candidate
+
+    def _prepare_params(
+        self, params: list[Param]
+    ) -> tuple[str, list[tuple[str, Any]], list[str]]:
+        """Build safe Python parameter list, deferring dynamic/mutable defaults into body."""
         parts: list[str] = []
+        deferred_defaults: list[tuple[str, Any]] = []
+        required_after_default: list[str] = []
+        seen_default = False
+
         for p in params:
             pname = _py_ident(p.name)
             if p.default is not None:
-                parts.append(f"{pname}={self._expr(p.default)}")
+                seen_default = True
+                if _is_safe_immutable_literal(p.default):
+                    parts.append(f"{pname}={repr(p.default.value)}")
+                else:
+                    parts.append(f"{pname}=_LUN_MISSING")
+                    deferred_defaults.append((p.name, p.default))
+            elif seen_default:
+                # Keep Python signature valid if a required param follows an optional param
+                parts.append(f"{pname}=_LUN_MISSING")
+                required_after_default.append(p.name)
             else:
                 parts.append(pname)
-        return ", ".join(parts)
 
-    def _emit_fn_body(self, params: list[Param], body: list[Any], indent: int) -> list[str]:
-        declared, assigned = _collect_scope_info(body)
+        return ", ".join(parts), deferred_defaults, required_after_default
+
+    def _emit_fn_body(
+        self,
+        params: list[Param],
+        body: list[Any],
+        indent: int,
+        deferred_defaults: list[tuple[str, Any]],
+        required_after_default: list[str],
+    ) -> list[str]:
+        declared, assigned, _consts = _collect_scope_info(body)
         declared.update(p.name for p in params)
         outer_vars: set[str] = set()
         for scope in self._scope_stack:
@@ -183,6 +543,24 @@ class PythonTranspiler:
         if nonlocals:
             names = ", ".join(_py_ident(n) for n in nonlocals)
             lines.append(f"{pad}nonlocal {names}")
+
+        # Emit deferred default evaluations inside the async body so await/mutable defaults work
+        for raw_name in required_after_default:
+            pname = _py_ident(raw_name)
+            lines.append(f"{pad}if {pname} is _LUN_MISSING:")
+            lines.append(
+                f"{pad}    raise LunRuntimeError({f'Missing required argument: {raw_name}'!r}, 'TypeError')"
+            )
+
+        for raw_name, default_node in deferred_defaults:
+            pname = _py_ident(raw_name)
+            self._hoisted_stack.append([])
+            expr_code = self._expr(default_node)
+            hoisted = self._hoisted_stack.pop()
+            lines.append(f"{pad}if {pname} is _LUN_MISSING:")
+            for fn_code in hoisted:
+                lines.extend(self._indent_lines(fn_code, indent + 1))
+            lines.append(f"{pad}    {pname} = {expr_code}")
 
         self._scope_stack.append(declared)
         try:
@@ -198,6 +576,9 @@ class PythonTranspiler:
     def _format_template(self, parts: list[tuple[str, Any]]) -> str:
         if not parts:
             return "''"
+        if len(parts) == 1 and parts[0][0] == "str":
+            return repr(parts[0][1])
+
         rendered: list[tuple[str, str]] = []
         can_fstring = True
         for kind, val in parts:
@@ -205,7 +586,7 @@ class PythonTranspiler:
                 rendered.append(("str", val))
             else:
                 expr_code = self._expr(val)
-                # Fall back to "".join(...) if expr contains chars unsafe in older f-strings
+                # Fall back to "".join(...) if expr contains chars unsafe in Python <3.12 f-strings
                 if any(ch in expr_code for ch in ('"', "\\", "\n", "\r", "{", "}")):
                     can_fstring = False
                 rendered.append(("expr", expr_code))
@@ -244,7 +625,11 @@ class PythonTranspiler:
         if isinstance(node, ListLiteral):
             return "[" + ", ".join(self._expr(e) for e in node.elements) + "]"
         if isinstance(node, DictLiteral):
-            return "{" + ", ".join(f"{k!r}: {self._expr(v)}" for k, v in node.entries) + "}"
+            entries = [
+                f"{k!r}: {self._expr(v)}" if isinstance(k, str) else f"{self._expr(k)}: {self._expr(v)}"
+                for k, v in node.entries
+            ]
+            return "{" + ", ".join(entries) + "}"
         if isinstance(node, Member):
             return f"_lun_get({self._expr(node.obj)}, {node.name!r})"
         if isinstance(node, Index):
@@ -255,12 +640,20 @@ class PythonTranspiler:
         if isinstance(node, Binary):
             if node.op == "+":
                 return f"_lun_add({self._expr(node.left)}, {self._expr(node.right)})"
+            if node.op == "??":
+                tmp = self._next_tmp()
+                left_code = self._expr(node.left)
+                right_code = self._expr(node.right)
+                # Python evaluates ternary condition BEFORE either branch
+                return f"({right_code} if ({tmp} := {left_code}) is None else {tmp})"
+            if node.op not in _BIN_PREC:
+                raise TranspileError(f"Unsupported binary operator: {node.op!r}")
             return f"({self._expr(node.left)} {node.op} {self._expr(node.right)})"
         if isinstance(node, FnExpr):
             name = self._next_fn()
-            params_src = self._emit_params(node.params)
+            params_src, deferred, req_after = self._prepare_params(node.params)
             param_names = ", ".join(repr(p.name) for p in node.params)
-            body_lines = self._emit_fn_body(node.params, node.body, indent=1)
+            body_lines = self._emit_fn_body(node.params, node.body, 1, deferred, req_after)
             code = "\n".join([
                 f"@_lun_params({param_names})",
                 f"async def {name}({params_src}):",
@@ -276,7 +669,7 @@ class PythonTranspiler:
             callee = self._expr(node.callee)
             args = ", ".join(self._expr(a) for a in node.args)
             return f"(await _lun_call({callee}{', ' + args if args else ''}))"
-        raise ValueError(f"Unsupported expression node: {node!r}")
+        raise TranspileError(f"Unsupported expression node: {node!r}")
 
     def _indent_lines(self, text: str, indent: int) -> list[str]:
         pad = "    " * indent
@@ -318,11 +711,16 @@ class PythonTranspiler:
 
         if isinstance(node, Use):
             if node.is_file:
-                bind = _py_ident(node.alias or _safe_mod_ident(node.module))
+                bind = _py_ident(node.alias or _safe_mod_ident(node.module, is_file=True))
                 main_lines.append(f"{pad}{bind} = await _interp._load_lun_file_module({node.module!r})")
             else:
-                bind = _py_ident(node.alias or node.module)
-                main_lines.append(f"{pad}{bind} = _interp.modules[{node.module!r}](_interp)")
+                default_bind = (
+                    _safe_mod_ident(node.module, is_file=False)
+                    if not _IDENT_RE.match(node.module)
+                    else node.module
+                )
+                bind = _py_ident(node.alias or default_bind)
+                main_lines.append(f"{pad}{bind} = _lun_use_module({node.module!r})")
         elif isinstance(node, Let):
             main_lines.append(f"{pad}{_py_ident(node.name)} = {self._expr(node.expr)}")
         elif isinstance(node, AssignTarget):
@@ -332,7 +730,9 @@ class PythonTranspiler:
             elif isinstance(node.target, Member):
                 main_lines.append(f"{pad}_lun_set({self._expr(node.target.obj)}, {node.target.name!r}, {rhs})")
             elif isinstance(node.target, Index):
-                main_lines.append(f"{pad}{self._expr(node.target.obj)}[{self._expr(node.target.key)}] = {rhs}")
+                main_lines.append(f"{pad}_lun_set_item({self._expr(node.target.obj)}, {self._expr(node.target.key)}, {rhs})")
+            else:
+                raise TranspileError(f"Unsupported assignment target: {node.target!r}")
         elif isinstance(node, CompoundAssign):
             rhs = self._expr(node.expr)
             if isinstance(node.target, Var):
@@ -340,7 +740,7 @@ class PythonTranspiler:
                 if node.op == "+":
                     main_lines.append(f"{pad}{name} = _lun_add({name}, {rhs})")
                 else:
-                    main_lines.append(f"{pad}{name} = ({name} {node.op} {rhs})")
+                    main_lines.append(f"{pad}{name} = _lun_binop({node.op!r}, {name}, {rhs})")
             elif isinstance(node.target, Member):
                 obj = self._expr(node.target.obj)
                 main_lines.append(f"{pad}_lun_compound_attr({obj}, {node.target.name!r}, {node.op!r}, {rhs})")
@@ -348,19 +748,24 @@ class PythonTranspiler:
                 obj = self._expr(node.target.obj)
                 key = self._expr(node.target.key)
                 main_lines.append(f"{pad}_lun_compound_item({obj}, {key}, {node.op!r}, {rhs})")
+            else:
+                raise TranspileError(f"Unsupported compound assignment target: {node.target!r}")
         elif isinstance(node, FnDef):
+            params_src, deferred, req_after = self._prepare_params(node.params)
             param_names = ", ".join(repr(p.name) for p in node.params)
             main_lines.append(f"{pad}@_lun_params({param_names})")
-            main_lines.append(f"{pad}async def {_py_ident(node.name)}({self._emit_params(node.params)}):")
-            main_lines.extend(self._emit_fn_body(node.params, node.body, indent + 1))
+            main_lines.append(f"{pad}async def {_py_ident(node.name)}({params_src}):")
+            main_lines.extend(self._emit_fn_body(node.params, node.body, indent + 1, deferred, req_after))
         elif isinstance(node, On):
             h_name = self._next_fn()
             spec = ", ".join(self._expr(a) for a in node.spec_args)
+            params_src, deferred, req_after = self._prepare_params(node.params)
             param_names = ", ".join(repr(p.name) for p in node.params)
             main_lines.append(f"{pad}@_lun_params({param_names})")
-            main_lines.append(f"{pad}async def {h_name}({self._emit_params(node.params)}):")
-            main_lines.extend(self._emit_fn_body(node.params, node.body, indent + 1))
-            main_lines.append(f"{pad}{_py_ident(node.target)}.register_event({node.event!r}, {h_name}, [{spec}])")
+            main_lines.append(f"{pad}async def {h_name}({params_src}):")
+            main_lines.extend(self._emit_fn_body(node.params, node.body, indent + 1, deferred, req_after))
+            target_code = _py_ident(node.target) if isinstance(node.target, str) else self._expr(node.target)
+            main_lines.append(f"{pad}{target_code}.register_event({node.event!r}, {h_name}, [{spec}])")
         elif isinstance(node, Return):
             val = self._expr(node.expr) if node.expr is not None else "None"
             main_lines.append(f"{pad}return {val}")
@@ -375,13 +780,13 @@ class PythonTranspiler:
             main_lines.extend(self._block(node.try_body, indent + 1))
             if node.err_name:
                 err_id = _py_ident(node.err_name)
-                main_lines.append(f"{pad}except Exception as _lun_exc:")
+                main_lines.append(f"{pad}except _b_Exception as _lun_exc:")
                 main_lines.append(
-                    f"{pad}    {err_id} = _lun_exc if isinstance(_lun_exc, LunRuntimeError) "
-                    f"else LunRuntimeError(builtins.str(_lun_exc), builtins.type(_lun_exc).__name__)"
+                    f"{pad}    {err_id} = _lun_exc if _b_isinstance(_lun_exc, LunRuntimeError) "
+                    f"else LunRuntimeError(_b_str(_lun_exc), _b_type(_lun_exc).__name__)"
                 )
             else:
-                main_lines.append(f"{pad}except Exception:")
+                main_lines.append(f"{pad}except _b_Exception:")
             main_lines.extend(self._block(node.catch_body, indent + 1))
         elif isinstance(node, If):
             main_lines.extend(self._emit_if(node, indent))
@@ -391,12 +796,17 @@ class PythonTranspiler:
         elif isinstance(node, ForIn):
             lhs = ", ".join(_py_ident(n) for n in node.var_names)
             it = self._expr(node.iterable)
+            # Evaluate iterable strictly once via helper functions
             if len(node.var_names) == 2:
-                it = f"({it}.items() if isinstance({it}, dict) else enumerate({it}))"
+                it = f"_lun_iter_pairs({it})"
+            else:
+                it = f"_lun_iter({it})"
             main_lines.append(f"{pad}for {lhs} in {it}:")
             main_lines.extend(self._block(node.body, indent + 1))
         elif isinstance(node, ExprStmt):
             main_lines.append(f"{pad}{self._expr(node.expr)}")
+        else:
+            raise TranspileError(f"Unsupported statement node: {node!r}")
 
         hoisted = self._hoisted_stack.pop()
         out: list[str] = []
@@ -406,23 +816,76 @@ class PythonTranspiler:
         return out
 
     def transpile(self, stmts: list[Any]) -> str:
+        self._fn_counter = 0
+        self._tmp_counter = 0
+        self._used_idents = _collect_all_idents(stmts)
+        self._hoisted_stack = [[]]
+
+        banner = (
+            f"# Auto-generated from {self.source_name} by lun transpiler"
+            if self.source_name
+            else "# Auto-generated by lun transpiler"
+        )
         header = [
+            banner,
             "import asyncio",
             "import builtins",
             "import inspect",
+            "import keyword as _lun_kw",
             "from pathlib import Path",
             "from types import SimpleNamespace",
             "from lun.core import Interpreter, LunRuntimeError, lun_to_str",
+        ]
+        if self.plugin_dirs:
+            header.append("from lun.plugin import load_plugins_into as _lun_load_plugins")
+
+        header.extend([
             "",
-            "_interp = Interpreter(base_dir=Path(__file__).resolve().parent)",
-            "env = _interp.globals.get('env')",
-            "keys = _interp.globals.get('keys')",
-            "values = _interp.globals.get('values')",
-            "type = _interp.globals.get('type')",
+            "# Snapshot Python builtins so user identifiers cannot corrupt runtime helpers",
+            "_b_dict = builtins.dict",
+            "_b_list = builtins.list",
+            "_b_str = builtins.str",
+            "_b_len = builtins.len",
+            "_b_isinstance = builtins.isinstance",
+            "_b_getattr = builtins.getattr",
+            "_b_setattr = builtins.setattr",
+            "_b_callable = builtins.callable",
+            "_b_type = builtins.type",
+            "_b_print = builtins.print",
+            "_b_range = builtins.range",
+            "_b_enumerate = builtins.enumerate",
+            "_b_iter = builtins.iter",
+            "_b_float = builtins.float",
+            "_b_Exception = builtins.Exception",
+            "_LUN_MISSING = builtins.object()",
+            "_LUN_RESERVED = builtins.frozenset({",
+            "    'asyncio', 'builtins', 'inspect', 'Path', 'SimpleNamespace',",
+            "    'Interpreter', 'LunRuntimeError', 'lun_to_str', '_interp',",
+            "    '_LUN_MISSING', '_LUN_RESERVED', '_lun_kw', 'main',",
+            "})",
+            "",
+            "_base_dir = Path(__file__).resolve().parent if '__file__' in globals() else Path.cwd()",
+            "_interp = Interpreter(base_dir=_base_dir)",
+        ])
+        if self.plugin_dirs:
+            header.append(f"_lun_load_plugins(_interp, plugin_dirs={self.plugin_dirs!r})")
+
+        header.extend([
+            "",
+            "# Export all Lun globals first, then lock Lun-compatible stdlib wrappers",
+            "for _lun_gk, _lun_gv in _interp.globals.items():",
+            "    if (",
+            "        _lun_gk.isidentifier()",
+            "        and not _lun_kw.iskeyword(_lun_gk)",
+            "        and _lun_gk not in _LUN_RESERVED",
+            "        and not _lun_gk.startswith(('_lun_', '_b_'))",
+            "    ):",
+            "        globals()[_lun_gk] = _lun_gv",
+            "",
             "str = lun_to_str",
-            "range = lambda *a: list(builtins.range(*a))",
-            "sleep = lambda s: asyncio.sleep(float(s))",
-            "print = lambda *a: builtins.print(*(lun_to_str(x) for x in a))",
+            "range = lambda *a: _b_list(_b_range(*a))",
+            "sleep = lambda s: asyncio.sleep(_b_float(s))",
+            "print = lambda *a: _b_print(*(lun_to_str(x) for x in a))",
             "",
             "def _lun_params(*names):",
             "    def _decorate(fn):",
@@ -430,75 +893,183 @@ class PythonTranspiler:
             "        return fn",
             "    return _decorate",
             "",
+            "def _lun_use_module(name):",
+            "    builder = _interp.modules.get(name)",
+            "    if builder is None:",
+            "        raise LunRuntimeError(f\"Unknown module or plugin: '{name}'. Run `lun plugins` to inspect installed plugins.\", 'ImportError')",
+            "    return builder(_interp)",
+            "",
             "def _lun_add(l, r):",
-            "    return f'{lun_to_str(l)}{lun_to_str(r)}' if isinstance(l, builtins.str) or isinstance(r, builtins.str) else l + r",
+            "    return f'{lun_to_str(l)}{lun_to_str(r)}' if _b_isinstance(l, _b_str) or _b_isinstance(r, _b_str) else l + r",
             "",
             "def _lun_binop(op, l, r):",
             "    if op == '+': return _lun_add(l, r)",
             "    if op == '-': return l - r",
             "    if op == '*': return l * r",
             "    if op == '/': return l / r",
+            "    if op == '//': return l // r",
             "    if op == '%': return l % r",
-            "    raise LunRuntimeError(f'Unknown compound operator: {op}')",
+            "    if op == '**': return l ** r",
+            "    raise LunRuntimeError(f'Unknown compound operator: {op}', 'SyntaxError')",
             "",
             "def _lun_get(obj, name):",
-            "    if isinstance(obj, (list, builtins.str)) and name == 'length':",
-            "        return builtins.len(obj)",
-            "    if isinstance(obj, dict):",
+            "    if obj is None:",
+            "        raise LunRuntimeError(f\"Cannot read property '{name}' of null\", 'TypeError')",
+            "    if _b_isinstance(obj, (_b_list, _b_str)) and name == 'length':",
+            "        return _b_len(obj)",
+            "    if _b_isinstance(obj, _b_dict):",
             "        if name in obj:",
             "            return obj[name]",
             "        if name == 'length':",
-            "            return builtins.len(obj)",
+            "            return _b_len(obj)",
             "        return None",
-            "    return getattr(obj, name)",
+            "    return _b_getattr(obj, name)",
             "",
             "def _lun_set(obj, name, value):",
-            "    if isinstance(obj, dict):",
+            "    if obj is None:",
+            "        raise LunRuntimeError(f\"Cannot set property '{name}' on null\", 'TypeError')",
+            "    if _b_isinstance(obj, _b_dict):",
             "        obj[name] = value",
             "    else:",
-            "        setattr(obj, name, value)",
+            "        _b_setattr(obj, name, value)",
             "",
             "def _lun_index(obj, key):",
-            "    return obj.get(key) if isinstance(obj, dict) else obj[key]",
+            "    if obj is None:",
+            "        raise LunRuntimeError('Cannot index into null', 'TypeError')",
+            "    return obj.get(key) if _b_isinstance(obj, _b_dict) else obj[key]",
+            "",
+            "def _lun_set_item(obj, key, value):",
+            "    if obj is None:",
+            "        raise LunRuntimeError('Cannot assign index on null', 'TypeError')",
+            "    obj[key] = value",
+            "",
+            "def _lun_iter(obj):",
+            "    if obj is None:",
+            "        raise LunRuntimeError('Cannot iterate over null', 'TypeError')",
+            "    try:",
+            "        _b_iter(obj)",
+            "    except _b_Exception as exc:",
+            "        raise LunRuntimeError(f'Cannot iterate over {_b_type(obj).__name__}: {exc}', 'TypeError')",
+            "    return obj",
+            "",
+            "def _lun_iter_pairs(obj):",
+            "    if obj is None:",
+            "        raise LunRuntimeError('Cannot iterate over null', 'TypeError')",
+            "    if _b_isinstance(obj, _b_dict):",
+            "        return obj.items()",
+            "    try:",
+            "        return _b_enumerate(obj)",
+            "    except _b_Exception as exc:",
+            "        raise LunRuntimeError(f'Cannot iterate over {_b_type(obj).__name__}: {exc}', 'TypeError')",
             "",
             "def _lun_compound_attr(obj, name, op, rhs):",
             "    _lun_set(obj, name, _lun_binop(op, _lun_get(obj, name), rhs))",
             "",
             "def _lun_compound_item(obj, key, op, rhs):",
-            "    obj[key] = _lun_binop(op, _lun_index(obj, key), rhs)",
+            "    _lun_set_item(obj, key, _lun_binop(op, _lun_index(obj, key), rhs))",
             "",
             "async def _lun_call(fn, *args):",
+            "    if not _b_callable(fn):",
+            "        raise LunRuntimeError(f'Cannot call non-callable value of type {_b_type(fn).__name__}', 'TypeError')",
             "    res = fn(*args)",
             "    return await res if inspect.isawaitable(res) else res",
             "",
             "async def _lun_call_method(obj, name, *args):",
-            "    if isinstance(obj, (list, builtins.str)):",
-            "        return await _interp._eval_builtin_method(obj, name, list(args))",
-            "    if isinstance(obj, dict):",
-            "        if name in obj and callable(obj[name]):",
+            "    if obj is None:",
+            "        raise LunRuntimeError(f\"Cannot call method '{name}' on null\", 'TypeError')",
+            "    if _b_isinstance(obj, (_b_list, _b_str)):",
+            "        return await _interp._eval_builtin_method(obj, name, _b_list(args))",
+            "    if _b_isinstance(obj, _b_dict):",
+            "        if name in obj and _b_callable(obj[name]):",
             "            return await _lun_call(obj[name], *args)",
-            "        return await _interp._eval_builtin_method(obj, name, list(args))",
-            "    return await _lun_call(getattr(obj, name), *args)",
+            "        return await _interp._eval_builtin_method(obj, name, _b_list(args))",
+            "    return await _lun_call(_b_getattr(obj, name), *args)",
             "",
-            "async def main():",
-        ]
-        main_declared, _ = _collect_scope_info(stmts)
-        self._scope_stack = [main_declared]
+            "async def main(attached_bot=None):",
+            "    if attached_bot is not None:",
+            "        _interp._attached_discord_bot = attached_bot",
+        ])
+
+        main_declared, main_assigned, _main_consts = _collect_scope_info(stmts)
+        self._scope_stack = [main_declared | main_assigned]
         body = self._block(stmts, indent=1)
-        footer = [
-            "",
-            "if __name__ == '__main__':",
-            "    asyncio.run(main())",
-        ]
+        footer: list[str] = []
+        if self.standalone:
+            footer = [
+                "",
+                "if __name__ == '__main__':",
+                "    asyncio.run(main())",
+            ]
         return "\n".join(header + body + footer) + "\n"
 
 
-def to_python(source: str) -> str:
+def _verify_python_syntax(code: str, filename: str) -> None:
+    try:
+        builtins.compile(code, filename, "exec")
+    except SyntaxError as exc:
+        lines = code.splitlines()
+        line_no = exc.lineno or 0
+        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+        raise TranspileError(
+            f"Generated Python failed syntax check at {filename}:{line_no}: {exc.msg}\n  {snippet}"
+        ) from exc
+
+
+def to_python(
+    source: str,
+    *,
+    source_name: str | None = None,
+    verify: bool = True,
+    strict_const: bool = False,
+    plugin_dirs: Iterable[str | Path] | None = None,
+    standalone: bool = True,
+) -> str:
     stmts = Parser(tokenize(source)).parse()
-    return PythonTranspiler().transpile(stmts)
+    if strict_const:
+        errors = [
+            d for d in analyze_ast(stmts, source_name=source_name or "<input>")
+            if d.severity == "error" and d.kind == "const_reassign"
+        ]
+        if errors:
+            raise TranspileError("\n".join(f"[{d.scope}] {d.message}" for d in errors))
+
+    code = PythonTranspiler(
+        source_name=source_name,
+        plugin_dirs=plugin_dirs,
+        standalone=standalone,
+    ).transpile(stmts)
+    if verify:
+        _verify_python_syntax(code, source_name or "<lun_transpiled>")
+    return code
 
 
-# ---------- 3. AST -> Formatted .lun ----------
+def transpile_file(
+    src_path: str | Path,
+    dst_path: str | Path | None = None,
+    *,
+    verify: bool = True,
+    strict_const: bool = False,
+    plugin_dirs: Iterable[str | Path] | None = None,
+    standalone: bool = True,
+) -> Path:
+    """Transpile a `.lun` file into an async Python `.py` file."""
+    src = Path(src_path).expanduser().resolve()
+    dst = Path(dst_path).expanduser().resolve() if dst_path else src.with_suffix(".py")
+    source = src.read_text(encoding="utf-8")
+    py_code = to_python(
+        source,
+        source_name=src.name,
+        verify=verify,
+        strict_const=strict_const,
+        plugin_dirs=plugin_dirs,
+        standalone=standalone,
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(py_code, encoding="utf-8")
+    return dst
+
+
+# ---------- 4. AST -> Formatted .lun ----------
 def _escape_template_text(text: str) -> str:
     return (
         text.replace("\\", "\\\\")
@@ -508,10 +1079,12 @@ def _escape_template_text(text: str) -> str:
     )
 
 
-def _format_dict_key(key: str) -> str:
-    if _IDENT_RE.match(key):
-        return key
-    return json.dumps(key, ensure_ascii=False)
+def _format_dict_key(key: Any) -> str:
+    if isinstance(key, str):
+        if _IDENT_RE.match(key):
+            return key
+        return json.dumps(key, ensure_ascii=False)
+    return str(key)
 
 
 class LunFormatter:
@@ -529,6 +1102,13 @@ class LunFormatter:
             return f"({text})"
         return text
 
+    def _format_block(self, stmts: list[Any], indent: int) -> str:
+        if not stmts:
+            return "{}"
+        pad = "    " * indent
+        inner = "\n".join(self._stmt(s, indent + 1) for s in stmts)
+        return f"{{\n{inner}\n{pad}}}"
+
     def _format_list(self, node: ListLiteral, indent: int) -> str:
         if not node.elements:
             return "[]"
@@ -544,13 +1124,19 @@ class LunFormatter:
     def _format_dict(self, node: DictLiteral, indent: int) -> str:
         if not node.entries:
             return "{}"
-        inline_pairs = [f"{_format_dict_key(k)}: {self._expr(v, indent)}" for k, v in node.entries]
+        inline_pairs = [
+            f"{_format_dict_key(k) if isinstance(k, str) else f'[{self._expr(k, indent)}]'}: {self._expr(v, indent)}"
+            for k, v in node.entries
+        ]
         inline = "{ " + ", ".join(inline_pairs) + " }"
         if len(inline) <= self.WRAP_WIDTH and all("\n" not in s for s in inline_pairs):
             return inline
         pad_inner = "    " * (indent + 1)
         pad_outer = "    " * indent
-        pairs = [f"{pad_inner}{_format_dict_key(k)}: {self._expr(v, indent + 1)}" for k, v in node.entries]
+        pairs = [
+            f"{pad_inner}{_format_dict_key(k) if isinstance(k, str) else f'[{self._expr(k, indent + 1)}]'}: {self._expr(v, indent + 1)}"
+            for k, v in node.entries
+        ]
         return "{\n" + ",\n".join(pairs) + f"\n{pad_outer}}}"
 
     def _expr(self, node: Any, indent: int = 0) -> str:
@@ -580,19 +1166,30 @@ class LunFormatter:
             return f"{self._wrap_atom(node.obj, indent)}[{self._expr(node.key, indent)}]"
         if isinstance(node, Unary):
             operand = self._expr(node.operand, indent)
-            if isinstance(node.operand, (Binary, Unary)):
+            if isinstance(node.operand, (Binary, Unary, FnExpr)):
                 operand = f"({operand})"
             return f"not {operand}" if node.op == "not" else f"-{operand}"
         if isinstance(node, Binary):
             my_prec = _BIN_PREC.get(node.op, 0)
+            right_assoc = node.op in _RIGHT_ASSOC_OPS
             left = self._expr(node.left, indent)
             if isinstance(node.left, FnExpr) or (
-                isinstance(node.left, Binary) and _BIN_PREC.get(node.left.op, 0) < my_prec
+                isinstance(node.left, Binary)
+                and (
+                    _BIN_PREC.get(node.left.op, 0) <= my_prec
+                    if right_assoc
+                    else _BIN_PREC.get(node.left.op, 0) < my_prec
+                )
             ):
                 left = f"({left})"
             right = self._expr(node.right, indent)
             if isinstance(node.right, FnExpr) or (
-                isinstance(node.right, Binary) and _BIN_PREC.get(node.right.op, 0) <= my_prec
+                isinstance(node.right, Binary)
+                and (
+                    _BIN_PREC.get(node.right.op, 0) < my_prec
+                    if right_assoc
+                    else _BIN_PREC.get(node.right.op, 0) <= my_prec
+                )
             ):
                 right = f"({right})"
             return f"{left} {node.op} {right}"
@@ -608,24 +1205,19 @@ class LunFormatter:
                 single = self._stmt(node.body[0], 0).strip()
                 if "\n" not in single and len(single) + len(params) <= 50:
                     return f"fn({params}) {{ {single} }}"
-            pad = "    " * indent
-            inner = "\n".join(self._stmt(s, indent + 1) for s in node.body)
-            return f"fn({params}) {{\n{inner}\n{pad}}}"
-        return ""
+            return f"fn({params}) {self._format_block(node.body, indent)}"
+        raise TranspileError(f"Unsupported expression node in formatter: {node!r}")
 
     def _stmt_if(self, node: If, indent: int) -> str:
         pad = "    " * indent
-        inner = "\n".join(self._stmt(s, indent + 1) for s in node.then_body)
-        out = f"{pad}if ({self._expr(node.cond, indent)}) {{\n{inner}\n{pad}}}"
+        out = f"{pad}if ({self._expr(node.cond, indent)}) {self._format_block(node.then_body, indent)}"
         cur_else = node.else_body
         while len(cur_else) == 1 and isinstance(cur_else[0], If):
             nxt = cur_else[0]
-            eb = "\n".join(self._stmt(s, indent + 1) for s in nxt.then_body)
-            out += f" else if ({self._expr(nxt.cond, indent)}) {{\n{eb}\n{pad}}}"
+            out += f" else if ({self._expr(nxt.cond, indent)}) {self._format_block(nxt.then_body, indent)}"
             cur_else = nxt.else_body
         if cur_else:
-            eb = "\n".join(self._stmt(s, indent + 1) for s in cur_else)
-            out += f" else {{\n{eb}\n{pad}}}"
+            out += f" else {self._format_block(cur_else, indent)}"
         return out
 
     def _stmt(self, node: Any, indent: int) -> str:
@@ -635,7 +1227,7 @@ class LunFormatter:
             alias = f" as {node.alias}" if node.alias else ""
             return f"{pad}use {target}{alias}"
         if isinstance(node, Let):
-            kw = "const" if node.is_const else "let"
+            kw = "const" if getattr(node, "is_const", False) else "let"
             return f"{pad}{kw} {node.name} = {self._expr(node.expr, indent)}"
         if isinstance(node, AssignTarget):
             return f"{pad}{self._expr(node.target, indent)} = {self._expr(node.expr, indent)}"
@@ -652,31 +1244,42 @@ class LunFormatter:
         if isinstance(node, ExprStmt):
             return f"{pad}{self._expr(node.expr, indent)}"
         if isinstance(node, FnDef):
-            inner = "\n".join(self._stmt(s, indent + 1) for s in node.body)
-            return f"{pad}fn {node.name}({self._params(node.params, indent)}) {{\n{inner}\n{pad}}}"
+            return f"{pad}fn {node.name}({self._params(node.params, indent)}) {self._format_block(node.body, indent)}"
         if isinstance(node, On):
             spec = f"({', '.join(self._expr(a, indent) for a in node.spec_args)}) " if node.spec_args else ""
-            inner = "\n".join(self._stmt(s, indent + 1) for s in node.body)
-            return f"{pad}on {node.target}.{node.event}{spec}({self._params(node.params, indent)}) {{\n{inner}\n{pad}}}"
+            target = node.target if isinstance(node.target, str) else self._expr(node.target, indent)
+            return f"{pad}on {target}.{node.event}{spec}({self._params(node.params, indent)}) {self._format_block(node.body, indent)}"
         if isinstance(node, If):
             return self._stmt_if(node, indent)
         if isinstance(node, While):
-            inner = "\n".join(self._stmt(s, indent + 1) for s in node.body)
-            return f"{pad}while ({self._expr(node.cond, indent)}) {{\n{inner}\n{pad}}}"
+            return f"{pad}while ({self._expr(node.cond, indent)}) {self._format_block(node.body, indent)}"
         if isinstance(node, ForIn):
-            inner = "\n".join(self._stmt(s, indent + 1) for s in node.body)
-            return f"{pad}for {', '.join(node.var_names)} in {self._expr(node.iterable, indent)} {{\n{inner}\n{pad}}}"
+            return f"{pad}for {', '.join(node.var_names)} in {self._expr(node.iterable, indent)} {self._format_block(node.body, indent)}"
         if isinstance(node, TryCatch):
-            tb = "\n".join(self._stmt(s, indent + 1) for s in node.try_body)
-            cb = "\n".join(self._stmt(s, indent + 1) for s in node.catch_body)
             err = f" ({node.err_name})" if node.err_name else ""
-            return f"{pad}try {{\n{tb}\n{pad}}} catch{err} {{\n{cb}\n{pad}}}"
-        return ""
+            return f"{pad}try {self._format_block(node.try_body, indent)} catch{err} {self._format_block(node.catch_body, indent)}"
+        raise TranspileError(f"Unsupported statement node in formatter: {node!r}")
 
-    def format_source(self, source: str) -> str:
+    def format_source(self, source: str, *, verify: bool = True) -> str:
         stmts = Parser(tokenize(source)).parse()
-        return "\n".join(self._stmt(s, 0) for s in stmts) + "\n"
+        if not stmts:
+            return ""
+        formatted = "\n".join(self._stmt(s, 0) for s in stmts) + "\n"
+        if verify:
+            # Confirm formatted output re-parses cleanly before returning/writing
+            Parser(tokenize(formatted)).parse()
+        return formatted
 
 
-def to_pretty_lun(source: str) -> str:
-    return LunFormatter().format_source(source)
+def to_pretty_lun(source: str, *, verify: bool = True) -> str:
+    return LunFormatter().format_source(source, verify=verify)
+
+
+def format_file(path: str | Path, *, write: bool = False, verify: bool = True) -> str:
+    """Format a `.lun` file, optionally writing changes back in place."""
+    target = Path(path).expanduser().resolve()
+    original = target.read_text(encoding="utf-8")
+    formatted = to_pretty_lun(original, verify=verify)
+    if write and formatted != original:
+        target.write_text(formatted, encoding="utf-8")
+    return formatted
