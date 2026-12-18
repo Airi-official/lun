@@ -13,7 +13,7 @@ from .plugin import (
 )
 from .transpiler import to_ast_json, to_pretty_lun, to_python
 
-__version__ = "2.3.5.0.1-alpha"
+__version__ = "2.3.5.0.2-alpha"
 
 
 async def run_file(path: str | Path, *, interp: Interpreter | None = None) -> Interpreter:

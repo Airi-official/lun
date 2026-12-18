@@ -1,6 +1,6 @@
 # Development Roadmap
 
-This document proposes a development sequence for Lun after `2.3.5.0.1-alpha`.
+This document proposes a development sequence for Lun after `2.3.5.0.2-alpha`.
 It is a planning document, not a release commitment. New language behavior should
 not be described as available until the interpreter and transpiler implement it
 consistently and the relevant tests pass.
@@ -21,7 +21,7 @@ of large modules:
 - `plugin.py` handles plugin discovery and registration as well as attaching,
   detaching, and reloading scripts on an existing Discord bot.
 
-The repository currently has 10 pytest tests, primarily covering packaging,
+The repository currently has 24 pytest tests covering packaging, CLI, runtime,
 `web`, and `term`. The update notes record 11 outstanding Ruff findings in
 existing source areas; re-run Ruff on the current checkout before treating that
 count as a live baseline.
@@ -152,16 +152,12 @@ release.
 
 ### Near-term
 
-- Add a `math.floor_div(a, b)` helper with tests for negative numbers, integers,
-  and division by zero.
-- Add `lun fmt --diff` so users can inspect formatting without replacing the
-  original source.
 - Add `lun check --watch` for continuous diagnostics without running the
   program.
 - Add reusable fake Discord interactions and bot fixtures for offline script
   tests.
-- Add tests and documentation for the `store` copy contract, atomic-write
-  failures, and synchronous I/O costs.
+- Measure synchronous store I/O costs and consider an async facade or
+  thread-offloaded operations if benchmarks justify the added complexity.
 
 ### Longer-term
 
@@ -180,16 +176,17 @@ release.
 1. **Establish the baseline.** Add lexer/parser/runtime/transpiler tests and
    required CI for pytest and Ruff. Record supported Python versions and
    optional Discord dependency jobs.
-2. **Fix call semantics and persistence behavior.** Reject invalid positional
-   calls, specify required/default handling, make store failures leave memory
-   and disk consistent, and add floor division as a named helper.
+2. **Fix call semantics and persistence behavior (complete).** Invalid
+   positional arity is rejected, default handling is preserved, store write
+   failures leave memory and disk consistent, and `math.floor_div` is
+   available.
 3. **Implement keyword arguments end to end.** Update parser, AST, binder,
    method/plugin/Discord calls, transpiler, formatter, and AST JSON in one
    feature branch. Test both interpreted and generated execution before
    documenting the syntax as supported.
-4. **Improve formatter safety.** Add `--diff` and regression tests for current
-   comment warnings and overwrite protections. Plan comment-preserving
-   formatting separately.
+4. **Improve formatter safety (in progress).** `lun fmt --diff` is available
+   for read-only inspection. Add regression tests for comment warnings and
+   overwrite protections; plan comment-preserving formatting separately.
 5. **Extract stable internal seams.** Move AST/lexer/parser first, then stdlib
    registry and transpiler responsibilities. Keep old import paths as
    compatibility facades.

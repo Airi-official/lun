@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import difflib
 import importlib.metadata
 import importlib.util
 import json
@@ -1015,9 +1016,24 @@ def _cmd_fmt(args: argparse.Namespace) -> int:
     if not src_path.exists():
         _err(f"File not found: {src_path}")
         return 1
+    if args.diff and (args.check or args.write or args.output):
+        _err("--diff cannot be combined with --check, --write, or --output.")
+        return 2
     source = _read_source(src_path)
     has_comments = _has_comments(source)
     formatted = to_pretty_lun(source, verify=not args.no_verify)
+
+    if args.diff:
+        if has_comments:
+            _warn(f"{src_path}: comments are not preserved by AST formatting.")
+        diff = difflib.unified_diff(
+            source.splitlines(keepends=True),
+            formatted.splitlines(keepends=True),
+            fromfile=str(src_path),
+            tofile=f"{src_path} (formatted)",
+        )
+        print("".join(diff), end="")
+        return 1 if source != formatted else 0
 
     if args.check:
         if has_comments:
@@ -1126,6 +1142,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("-o", "--output", help="Write formatted output to another file")
     p_fmt.add_argument("--check", action="store_true", help="Exit with code 1 if file is not formatted")
     p_fmt.add_argument("--force", action="store_true", help="Allow stripping comments when writing in place")
+    p_fmt.add_argument("--diff", action="store_true", help="Show a unified diff without writing changes")
     p_fmt.add_argument("--no-verify", action="store_true", help="Skip re-parse verification")
 
     p_eval = sub.add_parser("eval", help="Execute a quick inline .lun snippet")
