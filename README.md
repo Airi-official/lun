@@ -1,6 +1,6 @@
 # lun
 
-**LunBOT Scripting Language (`v2.2.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
+**LunBOT Scripting Language (`v2.3`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
