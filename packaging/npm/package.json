@@ -1,0 +1,26 @@
+{
+  "name": "lun-lang",
+  "version": "2.3.5-alpha.0.1",
+  "description": "Cross-platform command launcher for the lun scripting language",
+  "license": "MIT",
+  "homepage": "https://github.com/Airi-official/lun",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Airi-official/lun.git",
+    "directory": "packaging/npm"
+  },
+  "bin": {
+    "lun": "bin/lun.js"
+  },
+  "files": [
+    "bin/lun.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -6,6 +6,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import __version__ as LUN_VERSION
 from .core import (
     AssignTarget,
     Binary,
@@ -42,6 +44,7 @@ from .core import (
     Use,
     While,
     _load_dotenv_fallback,
+    _term_style,
     lun_to_str,
     tokenize,
 )
@@ -54,8 +57,6 @@ from .transpiler import (
     to_pretty_lun,
     to_python,
 )
-
-LUN_VERSION = "2.3"
 
 ENV_EXAMPLE = """# Copy this file to .env and fill in your real credentials.
 # Never commit .env or hardcode tokens in .lun scripts.
@@ -252,11 +253,43 @@ TEMPLATES = {
 
 # ---------- Small IO & Output Helpers ----------
 def _err(msg: str) -> None:
-    print(f"[lun:error] {msg}", file=sys.stderr)
+    print(f"{_term_style('[lun:error]', 'bright_red', True, stream=sys.stderr)} {msg}", file=sys.stderr)
 
 
 def _warn(msg: str) -> None:
-    print(f"[lun:warn] {msg}", file=sys.stderr)
+    print(f"{_term_style('[lun:warn]', 'yellow', True, stream=sys.stderr)} {msg}", file=sys.stderr)
+
+
+def _banner(title: str, subtitle: str = "") -> None:
+    print(_term_style(f"╭─ {title} ─╮", "indigo", True))
+    if subtitle:
+        print(_term_style(f"│ {subtitle}", "sky"))
+
+
+def _render_source_diagnostic(message: str, source: str, filename: str) -> None:
+    match = re.search(r"\[line (\d+):(\d+)\]", message)
+    _err(f"{filename}: {message}")
+    if not match:
+        return
+    line_no, col_no = (int(value) for value in match.groups())
+    lines = source.splitlines()
+    if not 1 <= line_no <= len(lines):
+        return
+    line = lines[line_no - 1]
+    gutter = str(line_no)
+    print(f"  {gutter} | {line}", file=sys.stderr)
+    marker = lines[line_no - 1][:max(0, col_no - 1)].expandtabs(4) + "^"
+    print(
+        f"  {' ' * len(gutter)} | {_term_style(marker, 'bright_red', True, stream=sys.stderr)}",
+        file=sys.stderr,
+    )
+    if "Expected" in message:
+        hint = "Check that the preceding expression has the required token or closing delimiter."
+    elif "Unexpected token" in message:
+        hint = "Check for a missing operator, comma, or unmatched delimiter near this location."
+    else:
+        hint = "Review the highlighted source location and nearby syntax."
+    print(f"  {_term_style('hint:', 'cyan', True, stream=sys.stderr)} {hint}", file=sys.stderr)
 
 
 def _resolve_lun_path(raw: str | Path) -> Path:
@@ -654,7 +687,7 @@ def _parse_repl_load_path(raw: str) -> str:
 async def _run_repl() -> int:
     _load_dotenv_fallback(Path.cwd() / ".env")
     interp = Interpreter()
-    print(f"lun v{LUN_VERSION} REPL (type ':help' for commands, 'exit' to quit)")
+    _banner(f"lun v{LUN_VERSION} REPL", "type :help for commands, exit to quit")
     buffer_lines: list[str] = []
 
     try:
@@ -816,7 +849,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"lun v{LUN_VERSION} Doctor")
+    _banner(f"lun v{LUN_VERSION} Doctor", "standard library core • environment report")
     print(f"  Python:         {sys.version.split()[0]} ({sys.executable})")
     print(f"  SQLite:         {sqlite3.sqlite_version}")
     print(f"  Package dir:    {root}")
@@ -903,7 +936,12 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return 1 if failed else 0
 
     for path, msg in res.errors:
-        _err(f"{path}: {msg}")
+        try:
+            source = _read_source(path)
+        except OSError:
+            _err(f"{path}: {msg}")
+        else:
+            _render_source_diagnostic(msg, source, str(path))
     for d in res.diagnostics:
         detail = f"[{d.scope}] ({d.kind}) {d.message}"
         if d.severity == "error":
@@ -1130,7 +1168,23 @@ def main(argv: list[str] | None = None) -> int:
         print("\n[lun] Stopped.", file=sys.stderr)
         return 0
     except (LunSyntaxError, LunRuntimeError, TranspileError) as exc:
-        _err(f"{type(exc).__name__}: {exc}")
+        source = ""
+        filename = getattr(args, "file", None)
+        if filename:
+            path = _resolve_lun_path(filename)
+            if path.is_file():
+                try:
+                    source = _read_source(path)
+                    filename = str(path)
+                except OSError:
+                    source = ""
+        elif hasattr(args, "code"):
+            source = args.code
+            filename = "<eval>"
+        if source:
+            _render_source_diagnostic(f"{type(exc).__name__}: {exc}", source, str(filename))
+        else:
+            _err(f"{type(exc).__name__}: {exc}")
         return 1
     except Exception as exc:
         _err(f"{type(exc).__name__}: {exc}")
