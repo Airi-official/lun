@@ -6,10 +6,12 @@ import copy
 import inspect
 import json
 import math
+import mimetypes
 import os
 import random
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time as _time
@@ -20,12 +22,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
 
 _DOTENV_ESCAPE_RE = re.compile(r'\\([nrt"\\])')
 _DOTENV_ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
@@ -62,6 +58,9 @@ def _load_dotenv_fallback(env_path: Path) -> None:
         elif " #" in val:
             val = val.split(" #", 1)[0].rstrip()
         os.environ.setdefault(key, val)
+
+
+_load_dotenv_fallback(Path.cwd() / ".env")
 
 
 # ---------- Lexer ----------
@@ -1281,6 +1280,444 @@ def _build_http_module(_interp: Interpreter) -> dict[str, Any]:
     }
 
 
+_TERM_COLORS = {
+    "black": 30,
+    "red": 31,
+    "green": 32,
+    "yellow": 33,
+    "blue": 34,
+    "magenta": 35,
+    "purple": 35,
+    "cyan": 36,
+    "white": 37,
+    "gray": 90,
+    "grey": 90,
+    "bright_red": 91,
+    "bright_green": 92,
+    "bright_yellow": 93,
+    "bright_blue": 94,
+    "bright_magenta": 95,
+    "bright_cyan": 96,
+    "bright_white": 97,
+    "indigo": 94,
+    "lavender": 95,
+    "sky": 96,
+}
+
+
+def _ansi_supported(stream: Any = None) -> bool:
+    stream = sys.stdout if stream is None else stream
+    if os.getenv("NO_COLOR") is not None or os.getenv("TERM", "").lower() == "dumb":
+        return False
+    if not getattr(stream, "isatty", lambda: False)():
+        return False
+    if os.name == "nt":
+        if os.getenv("WT_SESSION") or os.getenv("ANSICON") or os.getenv("TERM_PROGRAM"):
+            return True
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint()
+            return bool(
+                kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+                and kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            )
+        except (AttributeError, OSError):
+            return False
+    return True
+
+
+def _term_style(
+    text: Any,
+    color: Any = None,
+    bold: Any = False,
+    *,
+    stream: Any = None,
+) -> str:
+    value = lun_to_str(text)
+    if not _ansi_supported(stream):
+        return value
+    codes: list[str] = []
+    if bool(bold):
+        codes.append("1")
+    color_name = str(color or "").lower().replace(" ", "_")
+    if color_name in _TERM_COLORS:
+        codes.append(str(_TERM_COLORS[color_name]))
+    elif re.fullmatch(r"#[0-9a-fA-F]{6}", color_name):
+        red, green, blue = (int(color_name[i:i + 2], 16) for i in (1, 3, 5))
+        codes.append(f"38;2;{red};{green};{blue}")
+    if not codes:
+        return value
+    return f"\033[{';'.join(codes)}m{value}\033[0m"
+
+
+def _build_term_module(_interp: Interpreter) -> dict[str, Any]:
+    def _print_table(rows: Any) -> str:
+        if not isinstance(rows, (list, tuple)):
+            raise LunRuntimeError("term.print_table() expects a list of rows.", "TypeError")
+        rendered: list[list[str]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                rendered.append([lun_to_str(v) for v in row.values()])
+            elif isinstance(row, (list, tuple)):
+                rendered.append([lun_to_str(v) for v in row])
+            else:
+                rendered.append([lun_to_str(row)])
+        if not rendered:
+            output = "(empty)"
+        else:
+            width_count = max(len(row) for row in rendered)
+            widths = [
+                max((len(row[i]) for row in rendered if i < len(row)), default=0)
+                for i in range(width_count)
+            ]
+            line = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+            body = [
+                "| " + " | ".join(
+                    (row[i] if i < len(row) else "").ljust(widths[i])
+                    for i in range(width_count)
+                ) + " |"
+                for row in rendered
+            ]
+            output = "\n".join([
+                _term_style(line, "indigo"),
+                _term_style(body[0], "sky", True),
+                _term_style(line, "indigo"),
+                *body[1:],
+                _term_style(line, "indigo"),
+            ])
+        print(output)
+        return output
+
+    def _spinner(text: Any) -> str:
+        output = f"{_term_style('⠋', 'cyan', True)} {lun_to_str(text)}"
+        print(output)
+        return output
+
+    def _progress(current: Any, total: Any) -> str:
+        total_value = max(0, int(total))
+        current_value = max(0, int(current))
+        ratio = 1.0 if total_value == 0 else min(1.0, current_value / total_value)
+        width = 24
+        filled = round(width * ratio)
+        output = f"[{'█' * filled}{'░' * (width - filled)}] {ratio * 100:5.1f}%"
+        print(output)
+        return output
+
+    def _box(title: Any, content: Any) -> str:
+        heading = lun_to_str(title)
+        lines = lun_to_str(content).splitlines() or [""]
+        width = max(len(heading), *(len(line) for line in lines))
+        heading_line = _term_style(
+            f" {heading} {'─' * max(0, width - len(heading))}",
+            "lavender",
+            True,
+        )
+        output = "\n".join([
+            f"╭─{heading_line}╮",
+            *(f"│ {line.ljust(width)} │" for line in lines),
+            f"╰{'─' * (width + 2)}╯",
+        ])
+        print(output)
+        return output
+
+    return {
+        "print_table": _print_table,
+        "spinner": _spinner,
+        "progress": _progress,
+        "box": _box,
+        "style": _term_style,
+        "color_enabled": lambda: _ansi_supported(),
+    }
+
+
+@dataclass
+class _WebRequest:
+    method: str
+    path: str
+    query: dict[str, Any]
+    headers: dict[str, str]
+    body: bytes
+    params: dict[str, str] = field(default_factory=dict)
+
+    async def json(self) -> Any:
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LunRuntimeError(f"Invalid JSON request body: {exc}", "JSONDecodeError") from exc
+
+    async def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class _WebResponse:
+    def __init__(self) -> None:
+        self.status_code = 200
+        self.headers: dict[str, str] = {}
+        self.body = b""
+        self.sent = False
+
+    def status(self, code: Any) -> _WebResponse:
+        value = int(code)
+        if not 100 <= value <= 599:
+            raise LunRuntimeError("Response status must be between 100 and 599.", "ValueError")
+        self.status_code = value
+        return self
+
+    def json(self, value: Any) -> None:
+        self.headers["Content-Type"] = "application/json; charset=utf-8"
+        self.body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.sent = True
+
+    def html(self, value: Any) -> None:
+        self.headers["Content-Type"] = "text/html; charset=utf-8"
+        self.body = lun_to_str(value).encode("utf-8")
+        self.sent = True
+
+    def send(self, value: Any) -> None:
+        self.headers.setdefault("Content-Type", "text/plain; charset=utf-8")
+        self.body = lun_to_str(value).encode("utf-8")
+        self.sent = True
+
+
+class _WebModule:
+    _MAX_BODY = 1_048_576
+    _REASON = {
+        200: "OK", 201: "Created", 202: "Accepted", 204: "No Content",
+        301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request",
+        404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large",
+        500: "Internal Server Error",
+    }
+
+    def __init__(self, interp: Interpreter) -> None:
+        self.interp = interp
+        self.routes: list[tuple[str, str, list[str], Any]] = []
+        self.middleware: list[Any] = []
+        self.static_mounts: list[tuple[str, Path]] = []
+
+    @staticmethod
+    def _segments(path: str) -> list[str]:
+        return [part for part in path.strip("/").split("/") if part]
+
+    def register_event(self, event: str, handler: Any, args: list[Any]) -> None:
+        method = str(event).upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            raise LunRuntimeError(f"Unsupported web route method: {event}", "ValueError")
+        if len(args) != 1 or not isinstance(args[0], str):
+            raise LunRuntimeError(f"web.{event} route expects one path string.", "ArgumentError")
+        route_path = "/" + args[0].strip("/")
+        self.routes.append((method, route_path, self._segments(route_path), handler))
+
+    def get(self, path: str, handler: Any = None) -> Any:
+        return self._route_helper("GET", path, handler)
+
+    def post(self, path: str, handler: Any = None) -> Any:
+        return self._route_helper("POST", path, handler)
+
+    def put(self, path: str, handler: Any = None) -> Any:
+        return self._route_helper("PUT", path, handler)
+
+    def delete(self, path: str, handler: Any = None) -> Any:
+        return self._route_helper("DELETE", path, handler)
+
+    def _route_helper(self, method: str, path: str, handler: Any) -> Any:
+        if handler is None:
+            return {"method": method.lower(), "path": str(path)}
+        self.register_event(method.lower(), handler, [path])
+        return handler
+
+    def use(self, handler: Any) -> None:
+        if not callable(handler) and not isinstance(handler, LunFunction):
+            raise LunRuntimeError("web.use() expects a middleware function.", "TypeError")
+        self.middleware.append(handler)
+
+    def static(self, prefix: str, directory: str) -> None:
+        mount = "/" + str(prefix).strip("/")
+        root = Path(directory)
+        if not root.is_absolute():
+            root = self.interp.base_dir / root
+        self.static_mounts.append((mount, root.resolve()))
+
+    async def listen(self, port: Any = 8080, host: str = "127.0.0.1") -> None:
+        try:
+            port_num = int(port)
+            server = await asyncio.start_server(self._handle_client, str(host), port_num)
+        except (OSError, ValueError) as exc:
+            raise LunRuntimeError(f"Could not start web server: {exc}", type(exc).__name__) from exc
+        addresses = ", ".join(str(sock.getsockname()) for sock in server.sockets or [])
+        print(f"[lun:web] Listening on http://{addresses}")
+        async with server:
+            await server.serve_forever()
+
+    async def _read_request(self, reader: asyncio.StreamReader) -> _WebRequest:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=10)
+            method, target, _version = request_line.decode("ascii").strip().split(" ", 2)
+            headers: dict[str, str] = {}
+            header_bytes = 0
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=10)
+                header_bytes += len(line)
+                if header_bytes > 65_536:
+                    raise ValueError("Request headers are too large")
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                key, value = line.decode("latin-1").split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+            length = int(headers.get("content-length", "0"))
+            if length < 0:
+                raise ValueError("Invalid Content-Length")
+            if length > self._MAX_BODY:
+                raise OverflowError("Request body exceeds 1 MiB")
+            body = await asyncio.wait_for(reader.readexactly(length), timeout=10) if length else b""
+        except asyncio.IncompleteReadError as exc:
+            raise ValueError("Request ended before the complete body was received") from exc
+        except (UnicodeDecodeError, ValueError, asyncio.LimitOverrunError) as exc:
+            raise ValueError(f"Malformed HTTP request: {exc}") from exc
+
+        parts = urllib.parse.urlsplit(target)
+        query: dict[str, Any] = {}
+        for key, values in urllib.parse.parse_qs(parts.query, keep_blank_values=True).items():
+            query[key] = values[0] if len(values) == 1 else values
+        return _WebRequest(
+            method.upper(),
+            urllib.parse.unquote(parts.path or "/"),
+            query,
+            headers,
+            body,
+        )
+
+    async def _find_route(self, request: _WebRequest) -> Any:
+        path_parts = self._segments(request.path)
+        for method, _path, route_parts, handler in self.routes:
+            if method != request.method or len(route_parts) != len(path_parts):
+                continue
+            params: dict[str, str] = {}
+            for expected, actual in zip(route_parts, path_parts, strict=True):
+                if expected.startswith(":"):
+                    params[expected[1:]] = actual
+                elif expected != actual:
+                    break
+            else:
+                request.params = params
+                return handler
+        return None
+
+    async def _serve_static(self, request: _WebRequest, response: _WebResponse) -> bool:
+        for prefix, root in self.static_mounts:
+            if request.path != prefix and not request.path.startswith(prefix + "/"):
+                continue
+            relative = request.path[len(prefix):].lstrip("/") or "index.html"
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root):
+                response.status(404).send("Not Found")
+                return True
+            if not target.is_file():
+                continue
+            try:
+                response.body = await asyncio.to_thread(target.read_bytes)
+            except OSError as exc:
+                raise LunRuntimeError(f"Could not read static file: {exc}", "OSError") from exc
+            content_type, _encoding = mimetypes.guess_type(target.name)
+            response.headers["Content-Type"] = f"{content_type or 'application/octet-stream'}"
+            response.sent = True
+            return True
+        return False
+
+    async def _dispatch(self, request: _WebRequest, response: _WebResponse) -> None:
+        handler = await self._find_route(request)
+        if handler is None and not await self._serve_static(request, response):
+            response.status(404).send("Not Found")
+
+        async def _invoke(index: int) -> None:
+            if index < len(self.middleware):
+                next_called = False
+
+                async def _next() -> None:
+                    nonlocal next_called
+                    if next_called:
+                        raise LunRuntimeError("Middleware next() may only be called once.", "MiddlewareError")
+                    next_called = True
+                    await _invoke(index + 1)
+
+                await self.interp.invoke(self.middleware[index], [request, response, _next])
+            elif handler is not None and not response.sent:
+                await self.interp.invoke(handler, [request, response])
+
+        await _invoke(0)
+        if not response.sent:
+            response.send("")
+
+    async def _write_response(self, writer: asyncio.StreamWriter, response: _WebResponse) -> None:
+        reason = self._REASON.get(response.status_code, "Response")
+        body = b"" if response.status_code in {204, 304} else response.body
+        reserved = {"content-length", "connection", "x-content-type-options"}
+        headers = {
+            str(key).lower(): str(value)
+            for key, value in response.headers.items()
+            if str(key).lower() not in reserved
+        }
+        headers.update({
+            "content-length": str(len(body)),
+            "connection": "close",
+            "x-content-type-options": "nosniff",
+        })
+        head = f"HTTP/1.1 {response.status_code} {reason}\r\n"
+        for key, value in headers.items():
+            name, content = str(key), str(value)
+            if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name):
+                raise ValueError(f"invalid header name {name!r}")
+            if "\r" in content or "\n" in content:
+                raise ValueError(f"invalid line break in {name!r} header")
+            head += f"{name}: {content}\r\n"
+        writer.write(head.encode("latin-1") + b"\r\n" + body)
+        await writer.drain()
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        response = _WebResponse()
+        try:
+            request = await self._read_request(reader)
+            await self._dispatch(request, response)
+        except OverflowError as exc:
+            response.status(413).send(str(exc))
+        except LunRuntimeError as exc:
+            if exc.error_type == "JSONDecodeError":
+                response.status(400).send(exc.message)
+            else:
+                print(f"[lun:web:error] {type(exc).__name__}: {exc}", file=sys.stderr)
+                response.status(500).send("Internal Server Error")
+        except (ValueError, asyncio.TimeoutError) as exc:
+            response.status(400).send(str(exc))
+        except Exception as exc:
+            print(f"[lun:web:error] {type(exc).__name__}: {exc}", file=sys.stderr)
+            response.status(500).send("Internal Server Error")
+        try:
+            await self._write_response(writer, response)
+        except (ConnectionError, OSError):
+            pass
+        except ValueError as exc:
+            print(f"[lun:web:error] Invalid response header: {exc}", file=sys.stderr)
+            fallback = _WebResponse()
+            fallback.status(500).send("Internal Server Error")
+            await self._write_response(writer, fallback)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+
+
+def _build_web_module(interp: Interpreter) -> _WebModule:
+    return _WebModule(interp)
+
+
 class JsonStore:
     """Crash-safe persistent JSON key-value store with atomic writes."""
 
@@ -1692,6 +2129,8 @@ class Interpreter:
             "regex": _build_regex_module,
             "fs": _build_fs_module,
             "http": _build_http_module,
+            "term": _build_term_module,
+            "web": _build_web_module,
             "store": _build_store_module,
             "sqlite": _build_sqlite_module,
         })

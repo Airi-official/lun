@@ -1,0 +1,36 @@
+use web
+use term
+
+term.box("lun • API server", "Async HTTP • zero external dependencies")
+term.print_table([
+    ["Method", "Route", "Purpose"],
+    ["GET", "/api/users/:id", "Read a user"],
+    ["POST", "/api/users", "Create a user"]
+])
+
+web.use(fn(req, res, next) {
+    print(`[${req.method}] ${req.path}`)
+    next()
+})
+
+on web.get("/") (req, res) {
+    res.html("<h1>Welcome to the lun API</h1>")
+}
+
+on web.get("/api/users/:id") (req, res) {
+    res.json({
+        id: req.params.id,
+        search: req.query.q ?? null
+    })
+}
+
+on web.post("/api/users") (req, res) {
+    let user = req.json()
+    res.status(201).json({
+        created: true,
+        user: user
+    })
+}
+
+web.static("/assets", "./public")
+web.listen(8080, "127.0.0.1")

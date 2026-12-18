@@ -1,6 +1,6 @@
 # lun
 
-**LunBOT Scripting Language (`v2.3`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
+**Lun scripting language (`v2.3.5.0.1-alpha`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
@@ -22,6 +22,8 @@
 - [Discord Bot and Components V2](#discord-bot-and-components-v2)
 - [CLI Command Reference](#cli-command-reference)
 - [Transpiler, AST, and Formatter](#transpiler-ast-and-formatter)
+- [Release and Distribution](docu/release-and-distribution.md)
+- [Update Notes](docu/Update.md)
 - [Using as a `discord.py` Plugin](#using-as-a-discordpy-plugin)
 - [Building an External Plugin (`lun.plugins`)](#building-an-external-plugin-lunplugins)
 - [Project Structure and Testing](#project-structure-and-testing)
@@ -49,13 +51,13 @@
 Best for general scripting, HTTP requests, JSON store, SQLite, and CLI tools.
 
 ```bash
-pip install "git+[https://github.com/Airi-official/lun.git](https://github.com/Airi-official/lun.git)"
+pip install lun-lang
 ```
 
 ### 2. With Discord Bot Support
 | Extra | Additional Packages | Best For |
 |---|---|---|
-| `env` | `python-dotenv>=1.0.0` | Loading values from `.env` files |
+| `env` | `python-dotenv>=1.0.0` | Optional `.env` package; the core has a stdlib reader |
 | `discord` | `discord.py>=2.3.0`, `aiohttp>=3.9.0`, `python-dotenv` | Standard Discord bots (with fallback when `LayoutView` is unavailable) |
 | `discord-v2` | `discord.py>=2.6.0`, `aiohttp>=3.9.0`, `python-dotenv` | Discord bots using native Components V2 (`LayoutView`) |
 | `all` | Same as `discord` + `env` | Standard full bot installation |
@@ -63,17 +65,52 @@ pip install "git+[https://github.com/Airi-official/lun.git](https://github.com/A
 
 ```bash
 # Discord support (2.3+)
-pip install "lun[discord] @ git+[https://github.com/Airi-official/lun.git](https://github.com/Airi-official/lun.git)"
+pip install "lun-lang[discord]"
 
 # Discord native Components V2 (discord.py 2.6+)
-pip install "lun[discord-v2] @ git+[https://github.com/Airi-official/lun.git](https://github.com/Airi-official/lun.git)"
+pip install "lun-lang[discord-v2]"
 
-# Pin to release tag v2.2.0
-pip install "lun[discord] @ git+[https://github.com/Airi-official/lun.git@v2.2.0](https://github.com/Airi-official/lun.git@v2.2.0)"
+# Install the current prerelease from GitHub
+pip install "lun-lang @ git+https://github.com/Airi-official/lun.git"
 
 # Update to the latest commit
-pip install --upgrade --force-reinstall "lun[discord] @ git+[https://github.com/Airi-official/lun.git](https://github.com/Airi-official/lun.git)"
+pip install --upgrade lun-lang
 ```
+
+> **Registry status:** Packaging metadata and launchers are prepared in this
+> repository, but PyPI/npm publication has not been performed. Until a release
+> is published, install Python from the Git repository with the command above.
+
+### npm launcher
+
+The npm package exposes the same `lun` command by forwarding to Python 3.10+.
+Install the runtime and launcher (the npm package must first be published):
+
+```bash
+python3 -m pip install lun-lang
+npm install --global lun-lang
+lun --version
+```
+
+Set `LUN_PYTHON` if Python is installed under a non-default executable path.
+The canonical project version is `2.3.5.0.1-alpha`; npm uses the SemVer-valid
+equivalent `2.3.5-alpha.0.1`. The launcher package is in `packaging/npm/`.
+
+### Termux package
+
+Build a local `.deb` package on Termux or a Linux host with `dpkg-deb`:
+
+```bash
+bash packaging/termux/build.sh
+apt install ./packaging/termux/dist/lun-lang_2.3.5.0.1-alpha_all.deb
+```
+
+The `.deb` includes the Python runtime source and depends on Termux's `python`
+package. `pkg install lun-lang` becomes available only after the package is
+published to a Termux APT repository configured on the device.
+
+See [Release and Distribution](docu/release-and-distribution.md) for registry
+status and the release checklist.
 
 ### 3. Editable Install for Development
 ```bash
@@ -122,7 +159,7 @@ DISCORD_TOKEN=your_discord_bot_token_here
 DEV_GUILD_ID=
 ```
 
-- The runtime loads `.env` via `python-dotenv` if installed, or falls back to a built-in `.env` reader (checking both the script directory and current working directory).
+- The runtime loads `.env` with a built-in Python standard-library reader (checking both the script directory and current working directory).
 - **Never hardcode tokens in `.lun` files** — always use `env("DISCORD_TOKEN")` (`lun check` flags hardcoded secrets with the `hardcoded_secret` warning).
 - **Never commit `.env` or database files (`*.db`, `bot_data.json`)** to Git.
 
@@ -335,6 +372,28 @@ if (res.ok && res.json != null) {
 
 > **Parameter order:** `http.get/delete(url, headers?, timeout?, params?)` and `http.post/put/patch(url, body?, headers?, timeout?, params?)`
 
+### `term`
+`print_table(rows)`, `spinner(text)`, `progress(current, total)`, `box(title, content)`, `style(text, color, bold?)`, and `color_enabled()`. ANSI colors are enabled only for supported terminals and respect `NO_COLOR`.
+
+### `web` (Async, standard library only)
+Register routes with `on web.get("/path") (req, res) { ... }` and `on web.post("/path") (req, res) { ... }`. Requests expose `method`, `path`, `params`, `query`, `headers`, `json()`, and `text()`; responses provide `status(code)`, `json(value)`, `html(value)`, and `send(value)`. Middleware is registered with `web.use(fn(req, res, next) { ... })`; serve files with `web.static("/assets", "./public")`; start the server with `web.listen(8080, "127.0.0.1")`.
+
+```js
+use web
+
+on web.get("/users/:id") (req, res) {
+    res.json({ id: req.params.id, search: req.query.q ?? null })
+}
+
+on web.post("/users") (req, res) {
+    res.status(201).json(req.json())
+}
+
+web.listen(8080)
+```
+
+See [`examples/web_api.lun`](examples/web_api.lun) for a combined web API and terminal UI example.
+
 ### `store` (Atomic Persistent JSON Store)
 `store.open(filename?)` exposes: `get`, `get_or_set`, `has`, `set`, `update`, `push`, `inc`, `delete`, `clear`, `keys`, `values`, `all`
 
@@ -432,7 +491,7 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 
 | Command | Usage & Key Flags |
 |---|---|
-| `lun -v` / `--version` | Show version (`lun v2.2.0`) |
+| `lun -v` / `--version` | Show version (`lun v2.3.5.0.1-alpha`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
 | `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
@@ -552,6 +611,15 @@ lun/
 ├── pyproject.toml
 ├── README.md
 ├── LICENSE
+├── docu/
+│   ├── Update.md
+│   └── release-and-distribution.md
+├── examples/
+│   └── web_api.lun
+├── packaging/
+│   ├── npm/                 # npm CLI launcher (delegates to Python)
+│   └── termux/              # Termux .deb builder
+├── tests/
 └── src/
     └── lun/
         ├── core.py            # Lexer, Parser, AST, Async Interpreter, stdlib, JSON Store, SQLite
@@ -563,7 +631,7 @@ lun/
 
 ```bash
 # Run lint and tests (requires the dev extra)
-ruff check src
+ruff check src tests
 pytest
 ```
 
