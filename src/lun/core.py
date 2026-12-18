@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
 import inspect
 import json
 import math
@@ -25,6 +27,10 @@ try:
 except ImportError:
     pass
 
+_DOTENV_ESCAPE_RE = re.compile(r'\\([nrt"\\])')
+_DOTENV_ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+_IMPORT_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_lun_import_dir", default=None)
+
 
 def _load_dotenv_fallback(env_path: Path) -> None:
     """Load KEY=VALUE entries from a .env file without overriding existing env vars."""
@@ -48,7 +54,11 @@ def _load_dotenv_fallback(env_path: Path) -> None:
             continue
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-            val = val[1:-1]
+            quote = val[0]
+            inner = val[1:-1]
+            if quote == '"':
+                inner = _DOTENV_ESCAPE_RE.sub(lambda m: _DOTENV_ESCAPE_MAP[m.group(1)], inner)
+            val = inner
         elif " #" in val:
             val = val.split(" #", 1)[0].rstrip()
         os.environ.setdefault(key, val)
@@ -60,12 +70,13 @@ KEYWORDS = {
     "break", "continue", "try", "catch", "throw", "true", "false", "null",
     "and", "or", "not", "use", "as", "on",
 }
-TWO_CHAR_OPS = {"==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%="}
+THREE_CHAR_OPS = {"**="}
+TWO_CHAR_OPS = {"==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "??", "**"}
 ONE_CHAR_TOKENS = {
     "+", "-", "*", "/", "%", "=", "<", ">", "!",
     "(", ")", "{", "}", "[", "]", ",", ".", ";", ":",
 }
-ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "'": "'", "\\": "\\", "`": "`"}
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", '"': '"', "'": "'", "\\": "\\", "`": "`"}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -132,9 +143,11 @@ def _scan_template(source: str, start_idx: int, line: int, col: int) -> tuple[li
                 c = source[i]
                 if c in ('"', "'"):
                     quote = c
+                    q_line, q_col = line, col
                     expr_chars.append(c)
                     i += 1
                     col += 1
+                    closed_quote = False
                     while i < n:
                         ec = source[i]
                         expr_chars.append(ec)
@@ -155,7 +168,10 @@ def _scan_template(source: str, start_idx: int, line: int, col: int) -> tuple[li
                             i += 1
                             continue
                         if ec == quote:
+                            closed_quote = True
                             break
+                    if not closed_quote:
+                        raise LunSyntaxError(f"[line {q_line}:{q_col}] Unterminated string literal in template expression")
                     continue
                 if c == "`":
                     _, end_i, line, col = _scan_template(source, i, line, col)
@@ -169,6 +185,7 @@ def _scan_template(source: str, start_idx: int, line: int, col: int) -> tuple[li
                         col += 1
                     continue
                 if source[i : i + 2] == "/*":
+                    c_line, c_col = line, col
                     expr_chars.append("/*")
                     i += 2
                     col += 2
@@ -189,7 +206,7 @@ def _scan_template(source: str, start_idx: int, line: int, col: int) -> tuple[li
                             col += 1
                         i += 1
                     if not closed:
-                        raise LunSyntaxError(f"[line {line}:{col}] Unterminated block comment in template expression")
+                        raise LunSyntaxError(f"[line {c_line}:{c_col}] Unterminated block comment in template expression")
                     continue
                 if c == "{":
                     depth += 1
@@ -325,6 +342,11 @@ def tokenize(source: str) -> list[Token]:
                 col += 1
             word = source[start:i]
             tokens.append(Token(word if word in KEYWORDS else "IDENT", word, s_line, s_col))
+        elif source[i : i + 3] in THREE_CHAR_OPS:
+            op = source[i : i + 3]
+            tokens.append(Token(op, op, line, col))
+            i += 3
+            col += 3
         elif source[i : i + 2] in TWO_CHAR_OPS:
             op = source[i : i + 2]
             tokens.append(Token(op, op, line, col))
@@ -536,19 +558,24 @@ class Parser:
     def params(self) -> list[Param]:
         self.expect("(")
         items: list[Param] = []
+        seen: set[str] = set()
         if self.peek().kind != ")":
-            items.append(self._single_param())
+            p = self._single_param(seen)
+            items.append(p)
             while self.match(","):
                 if self.peek().kind == ")":
                     break
-                items.append(self._single_param())
+                items.append(self._single_param(seen))
         self.expect(")")
         return items
 
-    def _single_param(self) -> Param:
-        name = self.expect("IDENT").value
+    def _single_param(self, seen: set[str]) -> Param:
+        tok = self.expect("IDENT")
+        if tok.value in seen:
+            raise LunSyntaxError(f"[line {tok.line}:{tok.col}] Duplicate parameter name: {tok.value!r}")
+        seen.add(tok.value)
         default_expr = self.expr() if self.match("=") else None
-        return Param(name, default_expr)
+        return Param(tok.value, default_expr)
 
     def _arg_list(self) -> list[Any]:
         self.expect("(")
@@ -608,9 +635,13 @@ class Parser:
     def _parse_for(self) -> ForIn:
         self.advance()  # consume 'for'
         has_paren = bool(self.match("("))
-        var_names = [self.expect("IDENT").value]
+        first = self.expect("IDENT")
+        var_names = [first.value]
         if self.match(","):
-            var_names.append(self.expect("IDENT").value)
+            second = self.expect("IDENT")
+            if second.value == first.value:
+                raise LunSyntaxError(f"[line {second.line}:{second.col}] Duplicate loop variable: {second.value!r}")
+            var_names.append(second.value)
         self.expect("in")
         iterable = self.expr()
         if has_paren:
@@ -641,8 +672,10 @@ class Parser:
         if kind == "on":
             return self._parse_on()
         if kind == "return":
-            self.advance()
-            expr = None if self.peek().kind in ("}", ";", "EOF") else self.expr()
+            ret_tok = self.advance()
+            nxt = self.peek()
+            # Prevent bare `return` on its own line from swallowing the next statement
+            expr = None if (nxt.kind in ("}", ";", "EOF") or nxt.line > ret_tok.line) else self.expr()
             return Return(expr)
         if kind == "break":
             self.advance()
@@ -678,14 +711,20 @@ class Parser:
             if not isinstance(expr, (Var, Member, Index)):
                 raise LunSyntaxError(f"[line {eq_tok.line}:{eq_tok.col}] Invalid assignment target")
             return AssignTarget(expr, self.expr())
-        if comp := self.match("+=", "-=", "*=", "/=", "%="):
+        if comp := self.match("+=", "-=", "*=", "/=", "%=", "**="):
             if not isinstance(expr, (Var, Member, Index)):
                 raise LunSyntaxError(f"[line {comp.line}:{comp.col}] Invalid compound assignment target")
-            return CompoundAssign(expr, comp.kind[0], self.expr())
+            return CompoundAssign(expr, comp.kind[:-1], self.expr())
         return ExprStmt(expr)
 
     def expr(self) -> Any:
-        return self.or_expr()
+        return self.null_coalesce()
+
+    def null_coalesce(self) -> Any:
+        node = self.or_expr()
+        if self.match("??"):
+            node = Binary("??", node, self.null_coalesce())
+        return node
 
     def or_expr(self) -> Any:
         node = self.and_expr()
@@ -707,8 +746,15 @@ class Parser:
 
     def comparison(self) -> Any:
         node = self.term()
-        while tok := self.match("<", ">", "<=", ">=", "in"):
-            node = Binary(tok.kind, node, self.term())
+        while True:
+            if tok := self.match("<", ">", "<=", ">=", "in"):
+                node = Binary(tok.kind, node, self.term())
+            elif self.peek().kind == "not" and self.peek(1).kind == "in":
+                self.advance()
+                self.advance()
+                node = Binary("not in", node, self.term())
+            else:
+                break
         return node
 
     def term(self) -> Any:
@@ -727,7 +773,13 @@ class Parser:
         if tok := self.match("-", "!", "not"):
             op = "not" if tok.kind in ("!", "not") else "-"
             return Unary(op, self.unary())
-        return self.call()
+        return self.power()
+
+    def power(self) -> Any:
+        node = self.call()
+        if self.match("**"):
+            node = Binary("**", node, self.unary())
+        return node
 
     def call(self) -> Any:
         node = self.primary()
@@ -754,6 +806,8 @@ class Parser:
                 if p_kind == "str":
                     parsed_parts.append(("str", p_val))
                 else:
+                    if not p_val.strip():
+                        raise LunSyntaxError(f"[line {tok.line}:{tok.col}] Empty template expression '${{}}'")
                     try:
                         sub_parser = Parser(tokenize(p_val))
                         sub_expr = sub_parser.expr()
@@ -861,6 +915,15 @@ def _require_args(method: str, args: list[Any], min_count: int, max_count: int |
         raise LunRuntimeError(f"Method {method!r} expects at most {max_count} argument(s), got {count}.", "ArgumentError")
 
 
+def _to_int_arg(method: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise LunRuntimeError(f"Method {method!r} expects an integer, got bool.", "TypeError")
+    try:
+        return int(value)
+    except (ValueError, TypeError) as exc:
+        raise LunRuntimeError(f"Method {method!r} expected an integer argument: {exc}", "TypeError") from exc
+
+
 class Env:
     def __init__(self, parent: Env | None = None) -> None:
         self.parent = parent
@@ -890,6 +953,20 @@ class Env:
             self.parent.assign(name, value)
         else:
             raise LunRuntimeError(f"Undefined variable: {name}", "NameError")
+
+    def items(self) -> list[tuple[str, Any]]:
+        return list(self.vars.items())
+
+    def keys(self) -> list[str]:
+        return list(self.vars.keys())
+
+    def values(self) -> list[Any]:
+        return list(self.vars.values())
+
+    def __contains__(self, name: object) -> bool:
+        if name in self.vars:
+            return True
+        return bool(self.parent and name in self.parent)
 
 
 class LunFunction:
@@ -946,13 +1023,23 @@ def _build_time_module(_interp: Interpreter) -> dict[str, Any]:
         epoch = int(_time.time() if ts is None else ts)
         return f"<t:{epoch}:{style}>"
 
+    def _from_iso(raw: str) -> float:
+        text = str(raw).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+
+    def _format(fmt: str = "%Y-%m-%d %H:%M:%S", ts: int | float | None = None) -> str:
+        dt = datetime.now() if ts is None else datetime.fromtimestamp(float(ts))
+        return dt.strftime(fmt)
+
     return {
         "now": lambda: _time.time(),
         "unix": lambda: int(_time.time()),
         "now_ms": lambda: int(_time.time() * 1000),
         "iso": lambda: datetime.now(timezone.utc).isoformat(),
-        "from_iso": lambda s: datetime.fromisoformat(str(s)).timestamp(),
-        "format": lambda fmt="%Y-%m-%d %H:%M:%S": datetime.now().strftime(fmt),
+        "from_iso": _from_iso,
+        "format": _format,
         "tag": _timestamp_tag,
         "sleep": lambda seconds: asyncio.sleep(float(seconds)),
     }
@@ -1009,23 +1096,37 @@ def _build_fs_module(interp: Interpreter) -> dict[str, Any]:
         path = Path(p)
         return path if path.is_absolute() else (interp.base_dir / path)
 
+    def _fs_call(fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LunRuntimeError(f"Filesystem error: {exc}", type(exc).__name__) from exc
+
+    def _read(p: str) -> str:
+        return _fs_call(lambda: _resolve(p).read_text(encoding="utf-8"))
+
     def _write(p: str, data: Any) -> int:
-        target = _resolve(p)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        return target.write_text(lun_to_str(data), encoding="utf-8")
+        def _do() -> int:
+            target = _resolve(p)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return target.write_text(lun_to_str(data), encoding="utf-8")
+        return _fs_call(_do)
 
     def _append(p: str, data: Any) -> int:
-        target = _resolve(p)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("a", encoding="utf-8") as fh:
-            return fh.write(lun_to_str(data))
+        def _do() -> int:
+            target = _resolve(p)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                return fh.write(lun_to_str(data))
+        return _fs_call(_do)
 
     def _read_json(p: str, default: Any = None) -> Any:
         target = _resolve(p)
         if not target.exists():
             return default
+        raw = _fs_call(lambda: target.read_text(encoding="utf-8"))
         try:
-            return json.loads(target.read_text(encoding="utf-8"))
+            return json.loads(raw)
         except json.JSONDecodeError as exc:
             raise LunRuntimeError(f"Invalid JSON in {target}: {exc}", "JSONDecodeError") from exc
 
@@ -1036,7 +1137,7 @@ def _build_fs_module(interp: Interpreter) -> dict[str, Any]:
         target = _resolve(p)
         if not target.exists():
             return None
-        st = target.stat()
+        st = _fs_call(target.stat)
         return {
             "size": st.st_size,
             "modified": st.st_mtime,
@@ -1044,8 +1145,17 @@ def _build_fs_module(interp: Interpreter) -> dict[str, Any]:
             "is_dir": target.is_dir(),
         }
 
+    def _mkdir(p: str) -> None:
+        _fs_call(lambda: _resolve(p).mkdir(parents=True, exist_ok=True))
+
+    def _list(p: str = ".") -> list[str]:
+        return _fs_call(lambda: sorted(entry.name for entry in _resolve(p).iterdir()))
+
+    def _remove(p: str) -> None:
+        _fs_call(lambda: _resolve(p).unlink(missing_ok=True))
+
     return {
-        "read": lambda p: _resolve(p).read_text(encoding="utf-8"),
+        "read": _read,
         "write": _write,
         "append": _append,
         "read_json": _read_json,
@@ -1053,11 +1163,48 @@ def _build_fs_module(interp: Interpreter) -> dict[str, Any]:
         "exists": lambda p: _resolve(p).exists(),
         "is_file": lambda p: _resolve(p).is_file(),
         "is_dir": lambda p: _resolve(p).is_dir(),
-        "mkdir": lambda p: _resolve(p).mkdir(parents=True, exist_ok=True),
-        "list": lambda p=".": [entry.name for entry in _resolve(p).iterdir()],
+        "mkdir": _mkdir,
+        "list": _list,
         "stat": _stat,
-        "remove": lambda p: _resolve(p).unlink(missing_ok=True),
+        "remove": _remove,
     }
+
+
+def _merge_url_params(url: str, params: dict[str, Any] | None) -> str:
+    if not params:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    query_items = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    for k, v in params.items():
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                query_items.append((str(k), str(item)))
+        else:
+            query_items.append((str(k), str(v)))
+    merged_query = urllib.parse.urlencode(query_items)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, merged_query, parts.fragment))
+
+
+def _decode_response_body(raw_bytes: bytes, headers: Any) -> tuple[str, Any]:
+    charset = "utf-8"
+    ct = ""
+    if headers is not None:
+        ct = (headers.get("Content-Type") or "").lower()
+        header_charset = headers.get_content_charset() if hasattr(headers, "get_content_charset") else None
+        if header_charset:
+            charset = header_charset
+    try:
+        text = raw_bytes.decode(charset, errors="replace")
+    except LookupError:
+        text = raw_bytes.decode("utf-8", errors="replace")
+
+    parsed: Any = None
+    if "json" in ct:
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+    return text, parsed
 
 
 def _http_request_sync(
@@ -1068,11 +1215,7 @@ def _http_request_sync(
     timeout: float = 15.0,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    target_url = str(url)
-    if params:
-        qs = urllib.parse.urlencode(params, doseq=True)
-        sep = "&" if "?" in target_url else "?"
-        target_url = f"{target_url}{sep}{qs}"
+    target_url = _merge_url_params(str(url), params)
 
     req_headers = dict(headers or {})
     if not any(k.lower() == "user-agent" for k in req_headers):
@@ -1090,37 +1233,24 @@ def _http_request_sync(
     req = urllib.request.Request(target_url, data=data_bytes, headers=req_headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            ct = resp.headers.get("Content-Type", "").lower()
-            parsed: Any = None
-            if "json" in ct:
-                try:
-                    parsed = json.loads(raw)
-                except json.JSONDecodeError:
-                    parsed = None
+            raw_text, parsed = _decode_response_body(resp.read(), resp.headers)
             return {
                 "ok": 200 <= resp.status < 300,
                 "status": resp.status,
-                "text": raw,
+                "text": raw_text,
                 "json": parsed,
-                "headers": dict(resp.headers.items()),
+                "headers": dict(resp.headers.items()) if resp.headers else {},
             }
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        parsed = None
-        if "json" in exc.headers.get("Content-Type", "").lower():
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                parsed = None
+        raw_text, parsed = _decode_response_body(exc.read(), exc.headers)
         return {
             "ok": False,
             "status": exc.code,
-            "text": raw,
+            "text": raw_text,
             "json": parsed,
             "headers": dict(exc.headers.items()) if exc.headers else {},
         }
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         return {
             "ok": False,
             "status": 0,
@@ -1163,7 +1293,7 @@ class JsonStore:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     self._data = loaded
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 backup = path.with_suffix(path.suffix + ".corrupt.bak")
                 try:
                     backup.write_bytes(path.read_bytes())
@@ -1187,6 +1317,10 @@ class JsonStore:
             ) as tmp:
                 tmp.write(payload)
                 tmp.flush()
+                try:
+                    os.fsync(tmp.fileno())
+                except OSError:
+                    pass
                 tmp_path = Path(tmp.name)
             os.replace(tmp_path, self.path)
         except Exception:
@@ -1196,15 +1330,16 @@ class JsonStore:
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
-            return self._data.get(str(key), default)
+            k = str(key)
+            return copy.deepcopy(self._data[k]) if k in self._data else copy.deepcopy(default)
 
     def get_or_set(self, key: str, default: Any = None) -> Any:
         with self._lock:
             k = str(key)
             if k not in self._data:
-                self._data[k] = default
+                self._data[k] = copy.deepcopy(default)
                 self._save()
-            return self._data[k]
+            return copy.deepcopy(self._data[k])
 
     def has(self, key: str) -> bool:
         with self._lock:
@@ -1212,18 +1347,19 @@ class JsonStore:
 
     def set(self, key: str, value: Any) -> Any:
         with self._lock:
-            self._data[str(key)] = value
+            stored = copy.deepcopy(value)
+            self._data[str(key)] = stored
             self._save()
-            return value
+            return copy.deepcopy(stored)
 
     def update(self, mapping: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if not isinstance(mapping, dict):
                 raise LunRuntimeError("store.update() expects a dict.", "TypeError")
             for k, v in mapping.items():
-                self._data[str(k)] = v
+                self._data[str(k)] = copy.deepcopy(v)
             self._save()
-            return dict(self._data)
+            return copy.deepcopy(self._data)
 
     def push(self, key: str, value: Any) -> list[Any]:
         with self._lock:
@@ -1231,12 +1367,14 @@ class JsonStore:
             existing = self._data.get(k)
             if not isinstance(existing, list):
                 existing = []
-            existing.append(value)
+            existing.append(copy.deepcopy(value))
             self._data[k] = existing
             self._save()
-            return list(existing)
+            return copy.deepcopy(existing)
 
     def inc(self, key: str, amount: int | float = 1) -> int | float:
+        if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+            raise LunRuntimeError("store.inc() amount must be a number.", "TypeError")
         with self._lock:
             cur = self._data.get(str(key), 0)
             new_val = (cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0) + amount
@@ -1263,11 +1401,11 @@ class JsonStore:
 
     def values(self) -> list[Any]:
         with self._lock:
-            return list(self._data.values())
+            return copy.deepcopy(list(self._data.values()))
 
     def all(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._data)
+            return copy.deepcopy(self._data)
 
 
 def _build_store_module(interp: Interpreter) -> dict[str, Any]:
@@ -1307,7 +1445,10 @@ class AsyncSqliteDB:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 5000")
             if not self.is_memory:
-                conn.execute("PRAGMA journal_mode = WAL")
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                except sqlite3.Error:
+                    pass
             self._conn = conn
         return self._conn
 
@@ -1332,6 +1473,8 @@ class AsyncSqliteDB:
                 raise LunRuntimeError(f"SQLite error: {exc}", "DatabaseError") from exc
 
     def _execmany_sync(self, sql: str, rows: list[Any]) -> dict[str, Any]:
+        if not isinstance(rows, (list, tuple)):
+            raise LunRuntimeError("sqlite.executemany() expects a list of parameter rows.", "TypeError")
         with self._lock:
             try:
                 conn = self._ensure_conn()
@@ -1343,6 +1486,42 @@ class AsyncSqliteDB:
                     cur.close()
             except sqlite3.Error as exc:
                 raise LunRuntimeError(f"SQLite error: {exc}", "DatabaseError") from exc
+
+    def _transaction_sync(self, statements: list[Any]) -> list[dict[str, Any]]:
+        if not isinstance(statements, (list, tuple)):
+            raise LunRuntimeError("sqlite.transaction() expects a list of statements.", "TypeError")
+        with self._lock:
+            conn = self._ensure_conn()
+            results: list[dict[str, Any]] = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for item in statements:
+                    if isinstance(item, str):
+                        sql, params = item, ()
+                    elif isinstance(item, (list, tuple)) and len(item) >= 1:
+                        sql = str(item[0])
+                        params = self._norm_params(item[1] if len(item) > 1 else None)
+                    else:
+                        raise LunRuntimeError(
+                            "Each transaction item must be a SQL string or [sql, params].",
+                            "TypeError",
+                        )
+                    cur = conn.execute(sql, params)
+                    try:
+                        results.append({"changes": cur.rowcount, "last_id": cur.lastrowid})
+                    finally:
+                        cur.close()
+                conn.execute("COMMIT")
+                return results
+            except Exception as exc:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                if isinstance(exc, LunRuntimeError):
+                    raise
+                raise LunRuntimeError(f"SQLite transaction error: {exc}", "DatabaseError") from exc
 
     def _fetch_one_sync(self, sql: str, params: Any) -> dict[str, Any] | None:
         with self._lock:
@@ -1404,6 +1583,9 @@ class AsyncSqliteDB:
     async def executemany(self, sql: str, rows: list[Any]) -> dict[str, Any]:
         return await asyncio.to_thread(self._execmany_sync, sql, rows)
 
+    async def transaction(self, statements: list[Any]) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._transaction_sync, statements)
+
     async def fetch_one(self, sql: str, params: Any = None) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._fetch_one_sync, sql, params)
 
@@ -1447,7 +1629,10 @@ def _build_sqlite_module(interp: Interpreter) -> dict[str, Any]:
 
     async def _close_all() -> None:
         for db in list(interp._sqlite_cache.values()):
-            await db.close()
+            try:
+                await db.close()
+            except Exception:
+                pass
         interp._sqlite_cache.clear()
 
     return {"open": _open, "close_all": _close_all}
@@ -1466,8 +1651,22 @@ class Interpreter:
     _attached_discord_bot: Any = None
 
     def __post_init__(self) -> None:
+        def _safe_range(*args: Any) -> list[int]:
+            if not args:
+                raise LunRuntimeError("range() expects at least 1 argument.", "ArgumentError")
+            try:
+                return list(range(*args))
+            except TypeError as exc:
+                raise LunRuntimeError(f"range() error: {exc}", "TypeError") from exc
+
+        def _safe_len(obj: Any) -> int:
+            try:
+                return len(obj)
+            except TypeError as exc:
+                raise LunRuntimeError(f"len() error: {exc}", "TypeError") from exc
+
         self.globals.define("print", lambda *args: print(*(lun_to_str(a) for a in args)))
-        self.globals.define("len", len)
+        self.globals.define("len", _safe_len)
         self.globals.define("str", lun_to_str)
         self.globals.define("int", int)
         self.globals.define("float", float)
@@ -1479,7 +1678,7 @@ class Interpreter:
         self.globals.define("sum", sum)
         self.globals.define("sorted", sorted)
         self.globals.define("type", lambda x: "null" if x is None else type(x).__name__)
-        self.globals.define("range", lambda *args: list(range(*args)))
+        self.globals.define("range", _safe_range)
         self.globals.define("keys", lambda d: list(d.keys()) if isinstance(d, dict) else [])
         self.globals.define("values", lambda d: list(d.values()) if isinstance(d, dict) else [])
         self.globals.define("env", lambda key, default=None: os.getenv(key, default))
@@ -1516,15 +1715,28 @@ class Interpreter:
         res = callee(*args)
         return await res if inspect.isawaitable(res) else res
 
+    @staticmethod
+    def _callable_positional_count(fn: Any) -> int | None:
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+        except (TypeError, ValueError):
+            return None
+        return sum(
+            1 for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+
     async def _invoke_callback(self, fn: Any, item: Any, idx: int) -> Any:
         if isinstance(fn, LunFunction):
             return await fn.call(self, [item, idx])
-        try:
-            params = list(inspect.signature(fn).parameters.values())
-            accepts_two = len(params) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-            return await self.invoke(fn, [item, idx] if accepts_two else [item])
-        except (TypeError, ValueError):
-            return await self.invoke(fn, [item])
+        count = self._callable_positional_count(fn)
+        return await self.invoke(fn, [item, idx] if (count is not None and count >= 2) else [item])
+
+    async def _invoke_reducer(self, fn: Any, acc: Any, item: Any, idx: int) -> Any:
+        if isinstance(fn, LunFunction):
+            return await fn.call(self, [acc, item, idx])
+        count = self._callable_positional_count(fn)
+        return await self.invoke(fn, [acc, item, idx] if (count is not None and count >= 3) else [acc, item])
 
     async def run(self, source: str, env: Env | None = None) -> None:
         stmts = Parser(tokenize(source)).parse()
@@ -1534,46 +1746,95 @@ class Interpreter:
         resolved = path.resolve()
         self.base_dir = resolved.parent
         _load_dotenv_fallback(self.base_dir / ".env")
+        _load_dotenv_fallback(Path.cwd() / ".env")
         source = resolved.read_text(encoding="utf-8")
+        token = _IMPORT_DIR.set(self.base_dir)
         try:
             await self.run(source)
         finally:
+            _IMPORT_DIR.reset(token)
             await self.close_resources()
 
     async def close_resources(self) -> None:
         for db in list(self._sqlite_cache.values()):
-            await db.close()
+            try:
+                await db.close()
+            except Exception:
+                pass
         self._sqlite_cache.clear()
 
     async def exec_block(self, stmts: list[Any], env: Env) -> None:
         for stmt in stmts:
             await self.exec_stmt(stmt, env)
 
+    @staticmethod
+    def _read_member(obj: Any, name: str) -> Any:
+        if obj is None:
+            raise LunRuntimeError(f"Cannot read property {name!r} of null.", "TypeError")
+        if isinstance(obj, (list, str)) and name == "length":
+            return len(obj)
+        if isinstance(obj, dict):
+            if name in obj:
+                return obj[name]
+            if name == "length":
+                return len(obj)
+            return None
+        try:
+            return getattr(obj, name)
+        except AttributeError as exc:
+            raise LunRuntimeError(
+                f"Object of type {type(obj).__name__!r} has no attribute {name!r}.",
+                "AttributeError",
+            ) from exc
+
+    @staticmethod
+    def _write_member(obj: Any, name: str, value: Any) -> None:
+        if obj is None:
+            raise LunRuntimeError(f"Cannot set property {name!r} on null.", "TypeError")
+        if isinstance(obj, dict):
+            obj[name] = value
+        else:
+            try:
+                setattr(obj, name, value)
+            except AttributeError as exc:
+                raise LunRuntimeError(
+                    f"Cannot set property {name!r} on {type(obj).__name__!r}: {exc}",
+                    "AttributeError",
+                ) from exc
+
+    @staticmethod
+    def _read_index(obj: Any, key: Any) -> Any:
+        if obj is None:
+            raise LunRuntimeError("Cannot index into null.", "TypeError")
+        try:
+            return obj.get(key) if isinstance(obj, dict) else obj[key]
+        except (IndexError, TypeError, KeyError) as exc:
+            raise LunRuntimeError(str(exc), type(exc).__name__) from exc
+
+    @staticmethod
+    def _write_index(obj: Any, key: Any, value: Any) -> None:
+        if obj is None:
+            raise LunRuntimeError("Cannot assign index on null.", "TypeError")
+        try:
+            obj[key] = value
+        except (IndexError, TypeError, KeyError) as exc:
+            raise LunRuntimeError(str(exc), type(exc).__name__) from exc
+
     async def _assign_target(self, target: Any, value: Any, env: Env) -> None:
         if isinstance(target, Var):
             env.assign(target.name, value)
         elif isinstance(target, Member):
-            obj = await self.eval_expr(target.obj, env)
-            if obj is None:
-                raise LunRuntimeError(f"Cannot set property {target.name!r} on null.", "TypeError")
-            if isinstance(obj, dict):
-                obj[target.name] = value
-            else:
-                setattr(obj, target.name, value)
+            self._write_member(await self.eval_expr(target.obj, env), target.name, value)
         elif isinstance(target, Index):
             obj = await self.eval_expr(target.obj, env)
             key = await self.eval_expr(target.key, env)
-            if obj is None:
-                raise LunRuntimeError("Cannot assign index on null.", "TypeError")
-            try:
-                obj[key] = value
-            except (IndexError, TypeError, KeyError) as exc:
-                raise LunRuntimeError(str(exc), type(exc).__name__) from exc
+            self._write_index(obj, key, value)
         else:
             raise LunRuntimeError("Invalid assignment target", "SyntaxError")
 
     async def _load_lun_file_module(self, rel_path: str) -> dict[str, Any]:
-        target = (self.base_dir / rel_path).resolve()
+        cur_dir = _IMPORT_DIR.get() or self.base_dir
+        target = (cur_dir / rel_path).resolve()
         if not target.exists() and target.suffix == "":
             alt = target.with_suffix(".lun")
             if alt.exists():
@@ -1586,14 +1847,13 @@ class Interpreter:
             raise LunRuntimeError(f"Circular import detected while loading: {target.name}", "ImportError")
 
         mod_env = Env(self.globals)
-        prev_dir = self.base_dir
-        self.base_dir = target.parent
+        token = _IMPORT_DIR.set(target.parent)
         self._loading_modules.add(target)
         try:
             await self.run(target.read_text(encoding="utf-8"), mod_env)
         finally:
             self._loading_modules.discard(target)
-            self.base_dir = prev_dir
+            _IMPORT_DIR.reset(token)
         self._module_cache[target] = mod_env.vars
         return mod_env.vars
 
@@ -1613,9 +1873,24 @@ class Interpreter:
         elif isinstance(node, AssignTarget):
             await self._assign_target(node.target, await self.eval_expr(node.expr, env), env)
         elif isinstance(node, CompoundAssign):
-            cur = await self.eval_expr(node.target, env)
-            rhs = await self.eval_expr(node.expr, env)
-            await self._assign_target(node.target, self._apply_binary(node.op, cur, rhs), env)
+            # Evaluate target obj/key strictly once to avoid side-effect duplication
+            if isinstance(node.target, Var):
+                cur = env.get(node.target.name)
+                rhs = await self.eval_expr(node.expr, env)
+                env.assign(node.target.name, self._apply_binary(node.op, cur, rhs))
+            elif isinstance(node.target, Member):
+                obj = await self.eval_expr(node.target.obj, env)
+                cur = self._read_member(obj, node.target.name)
+                rhs = await self.eval_expr(node.expr, env)
+                self._write_member(obj, node.target.name, self._apply_binary(node.op, cur, rhs))
+            elif isinstance(node.target, Index):
+                obj = await self.eval_expr(node.target.obj, env)
+                key = await self.eval_expr(node.target.key, env)
+                cur = self._read_index(obj, key)
+                rhs = await self.eval_expr(node.expr, env)
+                self._write_index(obj, key, self._apply_binary(node.op, cur, rhs))
+            else:
+                raise LunRuntimeError("Invalid compound assignment target", "SyntaxError")
         elif isinstance(node, FnDef):
             env.define(node.name, LunFunction(node.params, node.body, env, name=node.name))
         elif isinstance(node, On):
@@ -1680,6 +1955,8 @@ class Interpreter:
                     break
         elif isinstance(node, ExprStmt):
             await self.eval_expr(node.expr, env)
+        else:
+            raise LunRuntimeError(f"Unknown statement node: {node!r}", "RuntimeError")
 
     @staticmethod
     def _apply_binary(op: str, l: Any, r: Any) -> Any:
@@ -1694,6 +1971,8 @@ class Interpreter:
                 return l / r
             if op == "%":
                 return l % r
+            if op == "**":
+                return l ** r
             if op == "==":
                 return l == r
             if op == "!=":
@@ -1708,8 +1987,12 @@ class Interpreter:
                 return l >= r
             if op == "in":
                 return l in r
+            if op == "not in":
+                return l not in r
         except ZeroDivisionError as exc:
             raise LunRuntimeError("Division or modulo by zero.", "ZeroDivisionError") from exc
+        except OverflowError as exc:
+            raise LunRuntimeError("Numeric overflow.", "OverflowError") from exc
         except TypeError as exc:
             raise LunRuntimeError(f"Invalid operands for {op!r}: {exc}", "TypeError") from exc
         raise LunRuntimeError(f"Unknown operator: {op}")
@@ -1729,7 +2012,10 @@ class Interpreter:
                 _require_args(method, args, 0, 1)
                 if not obj:
                     raise LunRuntimeError("Cannot pop() from an empty list.", "IndexError")
-                return obj.pop(int(args[0])) if args else obj.pop()
+                try:
+                    return obj.pop(_to_int_arg(method, args[0])) if args else obj.pop()
+                except IndexError as exc:
+                    raise LunRuntimeError("List pop() index out of range.", "IndexError") from exc
             if method == "shift":
                 if not obj:
                     raise LunRuntimeError("Cannot shift() from an empty list.", "IndexError")
@@ -1761,19 +2047,26 @@ class Interpreter:
             if method == "unique":
                 seen_items: list[Any] = []
                 for item in obj:
-                    if item not in seen_items:
+                    # Keep bool distinct from int (1 vs true, 0 vs false)
+                    if not any(type(s) is type(item) and s == item for s in seen_items):
                         seen_items.append(item)
                 return seen_items
             if method == "sort":
                 _require_args(method, args, 0, 1)
                 desc = bool(args[0]) if args else False
-                return sorted(obj, reverse=desc)
+                try:
+                    return sorted(obj, reverse=desc)
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Cannot sort list elements: {exc}", "TypeError") from exc
             if method == "sum":
-                return sum(obj)
+                try:
+                    return sum(obj)
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Cannot sum list elements: {exc}", "TypeError") from exc
             if method == "slice":
                 _require_args(method, args, 0, 2)
-                start = int(args[0]) if len(args) >= 1 and args[0] is not None else None
-                end = int(args[1]) if len(args) >= 2 and args[1] is not None else None
+                start = _to_int_arg(method, args[0]) if len(args) >= 1 and args[0] is not None else None
+                end = _to_int_arg(method, args[1]) if len(args) >= 2 and args[1] is not None else None
                 return obj[start:end]
             if method == "map":
                 _require_args(method, args, 1, 1)
@@ -1830,11 +2123,7 @@ class Interpreter:
                     acc = obj[0]
                     start_idx = 1
                 for idx in range(start_idx, len(obj)):
-                    acc = (
-                        await self.invoke(fn, [acc, obj[idx], idx])
-                        if isinstance(fn, LunFunction)
-                        else await self.invoke(fn, [acc, obj[idx]])
-                    )
+                    acc = await self._invoke_reducer(fn, acc, obj[idx], idx)
                 return acc
         elif isinstance(obj, str):
             if method == "upper":
@@ -1858,11 +2147,15 @@ class Interpreter:
                 if not args:
                     return obj.split()
                 sep = str(args[0])
-                maxsplit = int(args[1]) if len(args) == 2 else -1
+                maxsplit = _to_int_arg(method, args[1]) if len(args) == 2 else -1
+                if sep == "":
+                    if maxsplit >= 0 and maxsplit < len(obj):
+                        return list(obj[:maxsplit]) + [obj[maxsplit:]]
+                    return list(obj)
                 return obj.split(sep, maxsplit)
             if method in ("replace", "replace_all"):
                 _require_args(method, args, 2, 3)
-                count = int(args[2]) if len(args) == 3 else -1
+                count = _to_int_arg(method, args[2]) if len(args) == 3 else -1
                 return obj.replace(str(args[0]), str(args[1]), count)
             if method == "starts_with":
                 _require_args(method, args, 1, 1)
@@ -1878,19 +2171,19 @@ class Interpreter:
                 return obj.find(str(args[0]))
             if method == "repeat":
                 _require_args(method, args, 1, 1)
-                return obj * max(0, int(args[0]))
+                return obj * max(0, _to_int_arg(method, args[0]))
             if method == "pad_start":
                 _require_args(method, args, 1, 2)
                 fill = str(args[1]) if len(args) == 2 and str(args[1]) else " "
-                return obj.rjust(int(args[0]), fill[0])
+                return obj.rjust(_to_int_arg(method, args[0]), fill[0])
             if method == "pad_end":
                 _require_args(method, args, 1, 2)
                 fill = str(args[1]) if len(args) == 2 and str(args[1]) else " "
-                return obj.ljust(int(args[0]), fill[0])
+                return obj.ljust(_to_int_arg(method, args[0]), fill[0])
             if method == "slice":
                 _require_args(method, args, 0, 2)
-                start = int(args[0]) if len(args) >= 1 and args[0] is not None else None
-                end = int(args[1]) if len(args) >= 2 and args[1] is not None else None
+                start = _to_int_arg(method, args[0]) if len(args) >= 1 and args[0] is not None else None
+                end = _to_int_arg(method, args[1]) if len(args) >= 2 and args[1] is not None else None
                 return obj[start:end]
         elif isinstance(obj, dict):
             if method == "keys":
@@ -1901,24 +2194,38 @@ class Interpreter:
                 return [[k, v] for k, v in obj.items()]
             if method == "has":
                 _require_args(method, args, 1, 1)
-                return args[0] in obj
+                try:
+                    return args[0] in obj
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Unhashable dict key: {exc}", "TypeError") from exc
             if method == "get":
                 _require_args(method, args, 1, 2)
-                return obj.get(args[0], args[1] if len(args) > 1 else None)
+                try:
+                    return obj.get(args[0], args[1] if len(args) > 1 else None)
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Unhashable dict key: {exc}", "TypeError") from exc
             if method == "set":
                 _require_args(method, args, 2, 2)
-                obj[args[0]] = args[1]
+                try:
+                    obj[args[0]] = args[1]
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Unhashable dict key: {exc}", "TypeError") from exc
                 return args[1]
             if method in ("remove", "pop"):
                 _require_args(method, args, 1, 2)
-                return obj.pop(args[0], args[1] if len(args) > 1 else None)
+                try:
+                    return obj.pop(args[0], args[1] if len(args) > 1 else None)
+                except TypeError as exc:
+                    raise LunRuntimeError(f"Unhashable dict key: {exc}", "TypeError") from exc
             if method == "clear":
                 obj.clear()
                 return obj
             if method == "merge":
                 _require_args(method, args, 0, 1)
                 merged = dict(obj)
-                if args and isinstance(args[0], dict):
+                if args and args[0] is not None:
+                    if not isinstance(args[0], dict):
+                        raise LunRuntimeError("dict.merge() expects a dict.", "TypeError")
                     merged.update(args[0])
                 return merged
             if method == "update":
@@ -1949,35 +2256,11 @@ class Interpreter:
         if isinstance(node, FnExpr):
             return LunFunction(node.params, node.body, env)
         if isinstance(node, Member):
-            obj = await self.eval_expr(node.obj, env)
-            if obj is None:
-                raise LunRuntimeError(f"Cannot read property {node.name!r} of null.", "TypeError")
-            if isinstance(obj, (list, str)) and node.name == "length":
-                return len(obj)
-            if isinstance(obj, dict):
-                if node.name in obj:
-                    return obj[node.name]
-                if node.name == "length":
-                    return len(obj)
-                return None
-            try:
-                return getattr(obj, node.name)
-            except AttributeError as exc:
-                raise LunRuntimeError(
-                    f"Object of type {type(obj).__name__!r} has no attribute {node.name!r}.",
-                    "AttributeError",
-                ) from exc
+            return self._read_member(await self.eval_expr(node.obj, env), node.name)
         if isinstance(node, Index):
             obj = await self.eval_expr(node.obj, env)
             key = await self.eval_expr(node.key, env)
-            if obj is None:
-                raise LunRuntimeError("Cannot index into null.", "TypeError")
-            if isinstance(obj, dict):
-                return obj.get(key)
-            try:
-                return obj[key]
-            except (IndexError, TypeError) as exc:
-                raise LunRuntimeError(str(exc), type(exc).__name__) from exc
+            return self._read_index(obj, key)
         if isinstance(node, Unary):
             val = await self.eval_expr(node.operand, env)
             try:
@@ -1985,6 +2268,9 @@ class Interpreter:
             except TypeError as exc:
                 raise LunRuntimeError(f"Invalid operand for unary {node.op!r}: {exc}", "TypeError") from exc
         if isinstance(node, Binary):
+            if node.op == "??":
+                left = await self.eval_expr(node.left, env)
+                return await self.eval_expr(node.right, env) if left is None else left
             if node.op == "and":
                 left = await self.eval_expr(node.left, env)
                 return await self.eval_expr(node.right, env) if left else left
