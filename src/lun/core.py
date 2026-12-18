@@ -976,6 +976,12 @@ class LunFunction:
         self.name = name
 
     async def call(self, interp: Interpreter, args: list[Any]) -> Any:
+        if len(args) > len(self.params):
+            raise LunRuntimeError(
+                f"Function {self.name!r} expected at most {len(self.params)} argument(s), "
+                f"got {len(args)}.",
+                "TypeError",
+            )
         local = Env(self.closure)
         for idx, param in enumerate(self.params):
             if idx < len(args):
@@ -983,7 +989,10 @@ class LunFunction:
             elif param.default is not None:
                 local.define(param.name, await interp.eval_expr(param.default, local))
             else:
-                local.define(param.name, None)
+                raise LunRuntimeError(
+                    f"Function {self.name!r} is missing required argument {param.name!r}.",
+                    "TypeError",
+                )
         try:
             await interp.exec_block(self.body, local)
         except _ReturnSignal as sig:
@@ -997,6 +1006,7 @@ def _build_math_module(_interp: Interpreter) -> dict[str, Any]:
         "pi": math.pi,
         "e": math.e,
         "floor": math.floor,
+        "floor_div": lambda a, b: a // b,
         "ceil": math.ceil,
         "round": round,
         "sqrt": math.sqrt,
@@ -1739,9 +1749,9 @@ class JsonStore:
                     pass
                 self._data = {}
 
-    def _save(self) -> None:
+    def _save(self, data: dict[str, Any] | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self._data, ensure_ascii=False, indent=2)
+        payload = json.dumps(self._data if data is None else data, ensure_ascii=False, indent=2)
         tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1774,8 +1784,10 @@ class JsonStore:
         with self._lock:
             k = str(key)
             if k not in self._data:
-                self._data[k] = copy.deepcopy(default)
-                self._save()
+                updated = copy.deepcopy(self._data)
+                updated[k] = copy.deepcopy(default)
+                self._save(updated)
+                self._data = updated
             return copy.deepcopy(self._data[k])
 
     def has(self, key: str) -> bool:
@@ -1785,29 +1797,35 @@ class JsonStore:
     def set(self, key: str, value: Any) -> Any:
         with self._lock:
             stored = copy.deepcopy(value)
-            self._data[str(key)] = stored
-            self._save()
+            updated = copy.deepcopy(self._data)
+            updated[str(key)] = stored
+            self._save(updated)
+            self._data = updated
             return copy.deepcopy(stored)
 
     def update(self, mapping: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if not isinstance(mapping, dict):
                 raise LunRuntimeError("store.update() expects a dict.", "TypeError")
+            updated = copy.deepcopy(self._data)
             for k, v in mapping.items():
-                self._data[str(k)] = copy.deepcopy(v)
-            self._save()
+                updated[str(k)] = copy.deepcopy(v)
+            self._save(updated)
+            self._data = updated
             return copy.deepcopy(self._data)
 
     def push(self, key: str, value: Any) -> list[Any]:
         with self._lock:
             k = str(key)
-            existing = self._data.get(k)
+            updated = copy.deepcopy(self._data)
+            existing = updated.get(k)
             if not isinstance(existing, list):
                 existing = []
             existing.append(copy.deepcopy(value))
-            self._data[k] = existing
-            self._save()
-            return copy.deepcopy(existing)
+            updated[k] = existing
+            self._save(updated)
+            self._data = updated
+            return copy.deepcopy(self._data[k])
 
     def inc(self, key: str, amount: int | float = 1) -> int | float:
         if not isinstance(amount, (int, float)) or isinstance(amount, bool):
@@ -1815,22 +1833,27 @@ class JsonStore:
         with self._lock:
             cur = self._data.get(str(key), 0)
             new_val = (cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0) + amount
-            self._data[str(key)] = new_val
-            self._save()
+            updated = copy.deepcopy(self._data)
+            updated[str(key)] = new_val
+            self._save(updated)
+            self._data = updated
             return new_val
 
     def delete(self, key: str) -> bool:
         with self._lock:
             existed = str(key) in self._data
-            self._data.pop(str(key), None)
             if existed:
-                self._save()
+                updated = copy.deepcopy(self._data)
+                updated.pop(str(key), None)
+                self._save(updated)
+                self._data = updated
             return existed
 
     def clear(self) -> None:
         with self._lock:
-            self._data.clear()
-            self._save()
+            updated: dict[str, Any] = {}
+            self._save(updated)
+            self._data = updated
 
     def keys(self) -> list[str]:
         with self._lock:
@@ -2167,13 +2190,13 @@ class Interpreter:
 
     async def _invoke_callback(self, fn: Any, item: Any, idx: int) -> Any:
         if isinstance(fn, LunFunction):
-            return await fn.call(self, [item, idx])
+            return await fn.call(self, [item, idx][:len(fn.params)])
         count = self._callable_positional_count(fn)
         return await self.invoke(fn, [item, idx] if (count is not None and count >= 2) else [item])
 
     async def _invoke_reducer(self, fn: Any, acc: Any, item: Any, idx: int) -> Any:
         if isinstance(fn, LunFunction):
-            return await fn.call(self, [acc, item, idx])
+            return await fn.call(self, [acc, item, idx][:len(fn.params)])
         count = self._callable_positional_count(fn)
         return await self.invoke(fn, [acc, item, idx] if (count is not None and count >= 3) else [acc, item])
 

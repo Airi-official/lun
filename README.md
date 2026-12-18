@@ -1,6 +1,6 @@
 # lun
 
-**Lun scripting language (`v2.3.5.0.1-alpha`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
+**Lun scripting language (`v2.3.5.0.2-alpha`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
@@ -94,8 +94,8 @@ lun --version
 ```
 
 Set `LUN_PYTHON` if Python is installed under a non-default executable path.
-The canonical project version is `2.3.5.0.1-alpha`; npm uses the SemVer-valid
-equivalent `2.3.5-alpha.0.1`. The launcher package is in `packaging/npm/`.
+The canonical project version is `2.3.5.0.2-alpha`; npm uses the SemVer-valid
+equivalent `2.3.5-alpha.0.2`. The launcher package is in `packaging/npm/`.
 
 ### Termux package
 
@@ -103,7 +103,7 @@ Build a local `.deb` package on Termux or a Linux host with `dpkg-deb`:
 
 ```bash
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun-lang_2.3.5.0.1-alpha_all.deb
+apt install ./packaging/termux/dist/lun-lang_2.3.5.0.2-alpha_all.deb
 ```
 
 The `.deb` includes the Python runtime source and depends on Termux's `python`
@@ -338,7 +338,7 @@ on bot.command("ping") (ctx) {
 ## Standard Library Modules
 
 ### `math`
-`pi`, `e`, `floor`, `ceil`, `round`, `sqrt`, `abs`, `pow`, `log`, `sin`, `cos`, `min`, `max`, `sum`, `mean`, `random`, `randint`, `choice`, `shuffle`, `clamp`
+`pi`, `e`, `floor`, `floor_div`, `ceil`, `round`, `sqrt`, `abs`, `pow`, `log`, `sin`, `cos`, `min`, `max`, `sum`, `mean`, `random`, `randint`, `choice`, `shuffle`, `clamp`
 
 ### `time`
 `now()`, `unix()`, `now_ms()`, `iso()`, `from_iso(str)` (supports trailing `Z`), `format(fmt?, ts?)`, `tag(ts?, style?)` (creates Discord `<t:epoch:style>` timestamps), `sleep(sec)`
@@ -492,12 +492,12 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 
 | Command | Usage & Key Flags |
 |---|---|
-| `lun -v` / `--version` | Show version (`lun v2.3.5.0.1-alpha`) |
+| `lun -v` / `--version` | Show version (`lun v2.3.5.0.2-alpha`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
 | `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
 | `lun build <file>` | Transpile/export (`--to python\|ast\|lun`, `-o PATH`, `--strict-const`, `--no-verify`, `--no-standalone`, `--plugin-dir DIR`, `--compact`, `--stats`, `--force`) |
-| `lun fmt <file>` | Format `.lun` source (`-w`/`--write`, `-o PATH`, `--check`, `--force`, `--no-verify`) |
+| `lun fmt <file>` | Format `.lun` source (`-w`/`--write`, `-o PATH`, `--check`, `--diff`, `--force`, `--no-verify`) |
 | `lun eval "<code>"` | Execute a quick inline `.lun` snippet, e.g. `lun eval "2 ** 3 ** 2"` |
 | `lun repl` | Launch interactive REPL (commands: `:help`, `:vars`, `:load <file>`, `:cancel`, `:reset`, `:exit` / `exit`) |
 | `lun doctor` | Inspect Python, SQLite, packages, LayoutView V2, plugins, and `.env` (`--json`) |
@@ -511,6 +511,9 @@ lun check bot.lun --strict --json
 
 # Preview formatted output without overwriting the source file
 lun fmt bot.lun
+
+# Inspect formatting changes as a unified diff
+lun fmt bot.lun --diff
 
 # Format in place (CLI blocks overwriting files with comments unless --force is passed)
 lun fmt bot.lun -w --force
@@ -642,7 +645,7 @@ pytest
 ## Gotchas and Troubleshooting
 
 1. **`lun fmt -w` blocks overwriting files with comments:** The formatter reconstructs code from the AST, which drops comments. Pass `--force` (or back up the file first) if you intentionally want to strip comments.
-2. **Floor division:** `//` starts a single-line comment in `.lun` — use `math.floor(a / b)` for floor division.
+2. **Floor division:** `//` starts a single-line comment in `.lun`; use `math.floor_div(a, b)` for floor division.
 3. **Files from mobile or Windows editors:** The CLI reads source files using `utf-8-sig`, automatically stripping any UTF-8 BOM (`\ufeff`).
 4. **Slash commands do not show up after startup:** Set `DEV_GUILD_ID` in `.env` to sync instantly to a test server (global sync can take several minutes).
 5. **Prefix command `!ping` does not respond:** Confirm `intents.message_content: true` is set in code **and** that **Message Content Intent** is enabled in the Discord Developer Portal.

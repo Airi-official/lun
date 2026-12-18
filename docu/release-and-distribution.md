@@ -2,7 +2,7 @@
 
 ## Canonical Version
 
-The canonical release version is `2.3.5.0.1-alpha`, defined once in
+The canonical release version is `2.3.5.0.2-alpha`, defined once in
 `src/lun/__init__.py`. Hatch reads it through `pyproject.toml`, and the CLI
 imports the same value. The Python distribution is named `lun-lang`; the
 Python import package and command remain `lun`.
@@ -10,7 +10,7 @@ Python import package and command remain `lun`.
 The version string is valid PEP 440. Python wheel filenames may normalize the
 `-alpha` suffix to `a0`, while the package metadata retains the canonical
 version. npm requires strict SemVer, so its corresponding prerelease version
-is `2.3.5-alpha.0.1`.
+is `2.3.5-alpha.0.2`.
 
 ## Package Targets
 
@@ -42,7 +42,7 @@ Build a local Termux-compatible package with:
 
 ```sh
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun-lang_2.3.5.0.1-alpha_all.deb
+apt install ./packaging/termux/dist/lun-lang_2.3.5.0.2-alpha_all.deb
 ```
 
 The script builds a `.deb`; it does not publish an APT repository. `pkg install
@@ -80,6 +80,7 @@ build as a registry release.
 
 ## Language Feature Status
 
+Function calls reject missing required and excess positional arguments.
 Keyword arguments are not implemented yet. The proposed syntax is
 `call(value, guild=server)`. The parser should retain keyword pairs on each
 `Call` node; the interpreter should bind them by parameter name and forward

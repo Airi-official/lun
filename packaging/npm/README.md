@@ -15,6 +15,6 @@ On Windows, use `py -3 -m pip install lun-lang`. The launcher selects Python
 arguments to `python -m lun`. Set `LUN_PYTHON` to an executable path to choose
 a particular Python installation.
 
-The canonical project version is `2.3.5.0.1-alpha`. npm requires SemVer's
-three-part release version, so this prerelease is published as
-`2.3.5-alpha.0.1` on npm.
+The canonical project version is `2.3.5.0.2-alpha`. npm requires SemVer's
+three-part release version, so its corresponding prerelease version is
+`2.3.5-alpha.0.2`.

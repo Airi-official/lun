@@ -1,5 +1,26 @@
 # Update Notes
 
+## 2026-12-18 — `2.3.5.0.2-alpha`
+
+### Runtime and developer tools
+
+- Lun functions now report missing required and excess positional arguments
+  instead of silently inserting `null` or ignoring extra values. Optional
+  defaults, including explicit `null`, continue to work; collection callbacks
+  still receive only the arguments their Lun function declares.
+- Made JSON store mutations transactional in memory: a failed atomic file write
+  leaves the live data and persisted file unchanged.
+- Added `math.floor_div(a, b)` for exact floor division, including negative
+  operands, without changing `//` comment syntax.
+- Added read-only `lun fmt --diff` output. It returns 1 when formatting changes
+  are present, 0 when there are none, and rejects write-related options.
+
+### Version and publication
+
+- Bumped the canonical version to `2.3.5.0.2-alpha`; npm's corresponding
+  SemVer version is `2.3.5-alpha.0.2`.
+- The Python package, npm launcher, and Termux package have not been published.
+
 ## 2026-12-18 — `2.3.5.0.1-alpha`
 
 ### Release identity and packaging
