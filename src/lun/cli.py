@@ -4,31 +4,58 @@ import argparse
 import asyncio
 import importlib.metadata
 import importlib.util
+import json
 import os
+import sqlite3
 import sys
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .core import (
+    AssignTarget,
+    Binary,
+    Call,
+    CompoundAssign,
+    DictLiteral,
     ExprStmt,
     FnDef,
+    FnExpr,
     ForIn,
     If,
+    Index,
     Interpreter,
+    Let,
+    ListLiteral,
+    LunFunction,
     LunRuntimeError,
     LunSyntaxError,
+    Member,
     On,
     Parser,
+    Return,
+    TemplateExpr,
+    Throw,
     TryCatch,
+    Unary,
     Use,
     While,
+    _load_dotenv_fallback,
     lun_to_str,
     tokenize,
 )
 from .plugin import list_plugins
-from .transpiler import to_ast_json, to_pretty_lun, to_python
+from .transpiler import (
+    Diagnostic,
+    TranspileError,
+    analyze_ast,
+    to_ast_json,
+    to_pretty_lun,
+    to_python,
+)
 
-LUN_VERSION = "2.2.0"
+LUN_VERSION = "2.3"
 
 ENV_EXAMPLE = """# Copy this file to .env and fill in your real credentials.
 # Never commit .env or hardcode tokens in .lun scripts.
@@ -57,7 +84,7 @@ fn build_panel(user) {
     let theme = db.get(`theme:${user.id}`, "#5865F2")
     return ui.container([
         ui.section([
-            ui.text("## LunBOT v2.2 Dashboard"),
+            ui.text("## LunBOT v2.3 Dashboard"),
             ui.text(`Hello ${user.mention}! Total clicks: **${clicks}**`)
         ], ui.thumbnail(user.avatar_url, `${user.name} avatar`)),
         ui.separator(true, "small"),
@@ -144,8 +171,8 @@ on bot.select("dash:theme") (ctx) {
 }
 
 on bot.modal("feedback:modal") (ctx) {
-    let topic = ctx.field("topic").trim()
-    let details = ctx.field("details").trim()
+    let topic = (ctx.field("topic") ?? "").trim()
+    let details = (ctx.field("details") ?? "").trim()
     if (topic == "" || details == "") {
         ctx.reply("Please fill out both Topic and Details.", true)
         return
@@ -160,8 +187,8 @@ on bot.slash("greet", "Greet someone", {
     note: { type: "str", description: "Optional note", required: false }
 }) (ctx, user, note) {
     ctx.defer(false)
-    let msg = note
-    if (msg == null || msg.trim() == "") {
+    let msg = (note ?? "").trim()
+    if (msg == "") {
         msg = "Welcome!"
     }
     ctx.reply(`Hello ${user.mention}! ${msg}`)
@@ -223,36 +250,261 @@ TEMPLATES = {
 }
 
 
+# ---------- Small IO & Output Helpers ----------
+def _err(msg: str) -> None:
+    print(f"[lun:error] {msg}", file=sys.stderr)
+
+
+def _warn(msg: str) -> None:
+    print(f"[lun:warn] {msg}", file=sys.stderr)
+
+
+def _resolve_lun_path(raw: str | Path) -> Path:
+    path = Path(raw)
+    if not path.exists() and path.suffix == "":
+        alt = path.with_suffix(".lun")
+        if alt.exists():
+            return alt
+    return path
+
+
+def _read_source(path: Path) -> str:
+    # utf-8-sig gracefully strips optional BOM added by mobile/Windows editors
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _write_text_atomic(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp.write(content)
+            tmp.flush()
+            try:
+                os.fsync(tmp.fileno())
+            except OSError:
+                pass
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _display_rel(path: Path, base: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(base.resolve()))
+    except ValueError:
+        return path.name
+
+
+def _scan_lex_state(source: str) -> tuple[list[str], bool]:
+    """Scan `.lun` source tracking nested quotes, backtick templates, braces, and comments.
+
+    Returns (unclosed_stack, found_comment).
+    """
+    stack: list[str] = []
+    found_comment = False
+    i, n = 0, len(source)
+
+    while i < n:
+        ch = source[i]
+        top = stack[-1] if stack else None
+
+        if top == "line_comment":
+            if ch == "\n":
+                stack.pop()
+            i += 1
+            continue
+
+        if top == "block_comment":
+            if source[i : i + 2] == "*/":
+                stack.pop()
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if top in ('"', "'"):
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == top:
+                stack.pop()
+            i += 1
+            continue
+
+        if top == "template":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if source[i : i + 2] == "${":
+                stack.append("tpl_expr")
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+            i += 1
+            continue
+
+        # Normal code or inside `${...}` template expression
+        if source[i : i + 2] == "//":
+            found_comment = True
+            stack.append("line_comment")
+            i += 2
+            continue
+        if source[i : i + 2] == "/*":
+            found_comment = True
+            stack.append("block_comment")
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            stack.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            stack.append("template")
+            i += 1
+            continue
+        if ch in ("{", "(", "["):
+            stack.append(ch)
+        elif ch == "}":
+            if stack and stack[-1] in ("{", "tpl_expr"):
+                stack.pop()
+        elif ch == ")":
+            if stack and stack[-1] == "(":
+                stack.pop()
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+        i += 1
+
+    # A single-line comment at EOF without a trailing newline is complete
+    if stack and stack[-1] == "line_comment":
+        stack.pop()
+
+    return stack, found_comment
+
+
+def _has_comments(source: str) -> bool:
+    return _scan_lex_state(source)[1]
+
+
+def _is_block_incomplete(source: str) -> bool:
+    """Return True if braces/parens/brackets, strings, nested templates, or block comments are open."""
+    return len(_scan_lex_state(source)[0]) > 0
+
+
 # ---------- Project Inspection & Watch Helpers ----------
+@dataclass
+class ProjectCheckResult:
+    files: list[Path] = field(default_factory=list)
+    entry_stmts: int = 0
+    errors: list[tuple[Path, str]] = field(default_factory=list)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
 def _collect_local_uses(stmts: list[Any]) -> list[str]:
     found: list[str] = []
+    seen: set[str] = set()
 
-    def _walk(nodes: list[Any]) -> None:
+    def _add(rel_path: str) -> None:
+        if rel_path not in seen:
+            seen.add(rel_path)
+            found.append(rel_path)
+
+    def _walk_expr(node: Any) -> None:
+        if isinstance(node, FnExpr):
+            for p in node.params:
+                if p.default is not None:
+                    _walk_expr(p.default)
+            _walk_stmts(node.body)
+        elif isinstance(node, TemplateExpr):
+            for kind, val in node.parts:
+                if kind == "expr":
+                    _walk_expr(val)
+        elif isinstance(node, ListLiteral):
+            for elem in node.elements:
+                _walk_expr(elem)
+        elif isinstance(node, DictLiteral):
+            for k, v in node.entries:
+                if not isinstance(k, str):
+                    _walk_expr(k)
+                _walk_expr(v)
+        elif isinstance(node, Member):
+            _walk_expr(node.obj)
+        elif isinstance(node, Index):
+            _walk_expr(node.obj)
+            _walk_expr(node.key)
+        elif isinstance(node, Unary):
+            _walk_expr(node.operand)
+        elif isinstance(node, Binary):
+            _walk_expr(node.left)
+            _walk_expr(node.right)
+        elif isinstance(node, Call):
+            _walk_expr(node.callee)
+            for arg in node.args:
+                _walk_expr(arg)
+
+    def _walk_stmts(nodes: list[Any]) -> None:
         for node in nodes:
             if isinstance(node, Use) and node.is_file:
-                found.append(node.module)
-            elif isinstance(node, (FnDef, On, While, ForIn)):
-                _walk(node.body)
+                _add(node.module)
+            elif isinstance(node, Let):
+                _walk_expr(node.expr)
+            elif isinstance(node, (AssignTarget, CompoundAssign)):
+                _walk_expr(node.target)
+                _walk_expr(node.expr)
+            elif isinstance(node, FnDef):
+                for p in node.params:
+                    if p.default is not None:
+                        _walk_expr(p.default)
+                _walk_stmts(node.body)
+            elif isinstance(node, On):
+                for a in node.spec_args:
+                    _walk_expr(a)
+                for p in node.params:
+                    if p.default is not None:
+                        _walk_expr(p.default)
+                _walk_stmts(node.body)
+            elif isinstance(node, While):
+                _walk_expr(node.cond)
+                _walk_stmts(node.body)
+            elif isinstance(node, ForIn):
+                _walk_expr(node.iterable)
+                _walk_stmts(node.body)
             elif isinstance(node, If):
-                _walk(node.then_body)
-                _walk(node.else_body)
+                _walk_expr(node.cond)
+                _walk_stmts(node.then_body)
+                _walk_stmts(node.else_body)
             elif isinstance(node, TryCatch):
-                _walk(node.try_body)
-                _walk(node.catch_body)
+                _walk_stmts(node.try_body)
+                _walk_stmts(node.catch_body)
+            elif isinstance(node, (Return, Throw)):
+                if node.expr is not None:
+                    _walk_expr(node.expr)
+            elif isinstance(node, ExprStmt):
+                _walk_expr(node.expr)
 
-    _walk(stmts)
+    _walk_stmts(stmts)
     return found
 
 
-def check_project(entry: Path) -> tuple[list[Path], int, list[tuple[Path, str]]]:
-    """Parse entry file and recursively check imported local .lun modules."""
-    visited: list[Path] = []
+def inspect_project(entry: Path, *, run_lint: bool = True) -> ProjectCheckResult:
+    """Parse entry file, recursively check local `.lun` imports, and optionally lint ASTs."""
+    result = ProjectCheckResult()
     seen: set[Path] = set()
-    errors: list[tuple[Path, str]] = []
-    entry_stmts = 0
+    base_dir = entry.resolve().parent
 
     def _visit(path: Path, is_entry: bool = False) -> None:
-        nonlocal entry_stmts
         resolved = path.resolve()
         if not resolved.exists() and resolved.suffix == "":
             alt = resolved.with_suffix(".lun")
@@ -262,23 +514,32 @@ def check_project(entry: Path) -> tuple[list[Path], int, list[tuple[Path, str]]]
             return
         seen.add(resolved)
         if not resolved.exists():
-            errors.append((resolved, "File not found"))
+            result.errors.append((resolved, "File not found"))
             return
-        visited.append(resolved)
+        result.files.append(resolved)
         try:
-            source = resolved.read_text(encoding="utf-8")
+            source = _read_source(resolved)
             stmts = Parser(tokenize(source)).parse()
             if is_entry:
-                entry_stmts = len(stmts)
+                result.entry_stmts = len(stmts)
+            if run_lint:
+                label = _display_rel(resolved, base_dir)
+                result.diagnostics.extend(analyze_ast(stmts, source_name=label))
         except Exception as exc:
-            errors.append((resolved, f"{type(exc).__name__}: {exc}"))
+            result.errors.append((resolved, f"{type(exc).__name__}: {exc}"))
             return
 
         for rel_import in _collect_local_uses(stmts):
             _visit(resolved.parent / rel_import)
 
     _visit(entry, is_entry=True)
-    return visited, entry_stmts, errors
+    return result
+
+
+def check_project(entry: Path) -> tuple[list[Path], int, list[tuple[Path, str]]]:
+    """Backward-compatible syntax check helper returning (files, entry_stmts, errors)."""
+    res = inspect_project(entry, run_lint=False)
+    return res.files, res.entry_stmts, res.errors
 
 
 def _snapshot_mtimes(paths: list[Path]) -> dict[Path, int]:
@@ -291,37 +552,75 @@ def _snapshot_mtimes(paths: list[Path]) -> dict[Path, int]:
     return snap
 
 
-async def _run_with_watch(entry: Path, poll_interval: float = 1.0) -> int:
-    entry = entry.resolve()
-    files, _, errors = check_project(entry)
-    if errors:
-        for path, msg in errors:
-            print(f"[lun:error] {path}: {msg}")
+async def _run_with_watch(entry: Path, poll_interval: float = 1.0, *, run_lint: bool = True) -> int:
+    entry = _resolve_lun_path(entry).resolve()
+    poll_interval = max(0.1, float(poll_interval))
+
+    initial = inspect_project(entry, run_lint=run_lint)
+    if initial.errors:
+        for path, msg in initial.errors:
+            _err(f"{path}: {msg}")
         return 1
 
-    print(f"[lun:watch] Watching {len(files)} file(s) (Ctrl+C to stop)...")
-    tracked_files = files
+    lint_errors = [d for d in initial.diagnostics if d.severity == "error"]
+    for d in initial.diagnostics:
+        msg = f"[{d.scope}] ({d.kind}) {d.message}"
+        if d.severity == "error":
+            _err(msg)
+        else:
+            _warn(msg)
+    if lint_errors:
+        return 1
+
+    print(f"[lun:watch] Watching {len(initial.files)} file(s) (Ctrl+C to stop)...")
+    tracked_files = initial.files
     last_snap = _snapshot_mtimes(tracked_files)
     active_task = asyncio.create_task(Interpreter().run_file(entry))
+    reported_task_exit = False
 
     try:
         while True:
             await asyncio.sleep(poll_interval)
+
+            if active_task.done() and not reported_task_exit:
+                reported_task_exit = True
+                try:
+                    active_task.result()
+                    print("[lun:watch] Process finished. Waiting for file changes...")
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    _err(f"[watch] Runtime crashed ({type(exc).__name__}): {exc}")
+                    print("[lun:watch] Waiting for file changes to restart...", file=sys.stderr)
+
             cur_snap = _snapshot_mtimes(tracked_files)
             if cur_snap == last_snap:
                 continue
 
-            changed = [p.name for p, mtime in cur_snap.items() if last_snap.get(p) != mtime]
+            changed = [
+                _display_rel(p, entry.parent)
+                for p, mtime in cur_snap.items()
+                if last_snap.get(p) != mtime
+            ]
             print(f"\n[lun:watch] Change detected: {', '.join(changed)}")
             last_snap = cur_snap
 
-            new_files, _, new_errors = check_project(entry)
-            if new_errors:
-                for path, msg in new_errors:
-                    print(f"[lun:watch] Reload skipped ({path.name}): {msg}")
+            checked = inspect_project(entry, run_lint=run_lint)
+            if checked.errors:
+                for path, msg in checked.errors:
+                    _warn(f"Reload skipped ({_display_rel(path, entry.parent)}): {msg}")
                 continue
 
-            tracked_files = new_files
+            new_lint_errors = [d for d in checked.diagnostics if d.severity == "error"]
+            for d in checked.diagnostics:
+                if d.severity == "warning":
+                    _warn(f"[{d.scope}] ({d.kind}) {d.message}")
+            if new_lint_errors:
+                for d in new_lint_errors:
+                    _warn(f"Reload skipped [{d.scope}] ({d.kind}): {d.message}")
+                continue
+
+            tracked_files = checked.files
             last_snap = _snapshot_mtimes(tracked_files)
             if not active_task.done():
                 active_task.cancel()
@@ -330,10 +629,11 @@ async def _run_with_watch(entry: Path, poll_interval: float = 1.0) -> int:
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
-                    print(f"[lun:watch] Previous run exited with {type(exc).__name__}: {exc}")
+                    _warn(f"Previous run exited with {type(exc).__name__}: {exc}")
 
             print("[lun:watch] Restarting runtime...")
             active_task = asyncio.create_task(Interpreter().run_file(entry))
+            reported_task_exit = False
     finally:
         if not active_task.done():
             active_task.cancel()
@@ -343,124 +643,107 @@ async def _run_with_watch(entry: Path, poll_interval: float = 1.0) -> int:
                 pass
 
 
-# ---------- REPL Helpers ----------
-def _is_block_incomplete(source: str) -> bool:
-    """Return True if braces/parens/brackets, strings, or block comments are still open."""
-    i, n = 0, len(source)
-    depth = 0
-    in_quote: str | None = None
-    in_block_comment = False
-
-    while i < n:
-        ch = source[i]
-        if in_block_comment:
-            if source[i : i + 2] == "*/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_quote is not None:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if source[i : i + 2] == "//":
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if source[i : i + 2] == "/*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch in ('"', "'", "`"):
-            in_quote = ch
-            i += 1
-            continue
-        if ch in ("{", "(", "["):
-            depth += 1
-        elif ch in ("}", ")", "]"):
-            depth = max(0, depth - 1)
-        i += 1
-
-    return depth > 0 or in_quote is not None or in_block_comment
+# ---------- REPL ----------
+def _parse_repl_load_path(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1]
+    return text
 
 
 async def _run_repl() -> int:
+    _load_dotenv_fallback(Path.cwd() / ".env")
     interp = Interpreter()
     print(f"lun v{LUN_VERSION} REPL (type ':help' for commands, 'exit' to quit)")
     buffer_lines: list[str] = []
 
-    while True:
-        prompt = "...  " if buffer_lines else "lun> "
-        try:
-            line = input(prompt)
-        except EOFError:
-            print()
-            break
-        except KeyboardInterrupt:
-            print()
-            if buffer_lines:
-                buffer_lines.clear()
-                continue
-            break
-
-        stripped = line.strip()
-        if not buffer_lines:
-            if stripped.lower() in ("exit", "quit", ":exit", ":quit"):
+    try:
+        while True:
+            prompt = "...  " if buffer_lines else "lun> "
+            try:
+                line = input(prompt)
+            except EOFError:
+                print()
                 break
-            if stripped == ":help":
-                print("REPL commands:")
-                print("  :help           Show this help")
-                print("  :vars           List defined variables")
-                print("  :load <file>    Run a .lun file in this session")
-                print("  :reset          Clear session state")
-                print("  :exit / exit    Quit REPL")
-                continue
-            if stripped == ":vars":
-                for name, val in interp.globals.vars.items():
-                    if not callable(val):
-                        print(f"  {name} = {lun_to_str(val)}")
-                continue
-            if stripped == ":reset":
-                interp = Interpreter()
-                print("[repl] Session reset.")
-                continue
-            if stripped.startswith(":load "):
-                target = Path(stripped[6:].strip())
-                try:
-                    await interp.run_file(target)
-                    print(f"[repl] Loaded {target}")
-                except Exception as exc:
-                    print(f"[error] {type(exc).__name__}: {exc}")
-                continue
-            if not stripped:
+            except KeyboardInterrupt:
+                print()
+                if buffer_lines:
+                    buffer_lines.clear()
+                    print("[repl] Input cancelled.")
+                    continue
+                break
+
+            stripped = line.strip()
+            if buffer_lines and stripped == ":cancel":
+                buffer_lines.clear()
+                print("[repl] Input cancelled.")
                 continue
 
-        if buffer_lines and not stripped:
-            # Blank line submits/cancels lingering incomplete buffer
-            source = "\n".join(buffer_lines)
-            buffer_lines.clear()
-        else:
+            if not buffer_lines:
+                if stripped.lower() in ("exit", "quit", ":exit", ":quit"):
+                    break
+                if stripped == ":help":
+                    print("REPL commands:")
+                    print("  :help           Show this help")
+                    print("  :vars           List defined variables and functions")
+                    print("  :load <file>    Run a .lun file in this session")
+                    print("  :cancel         Cancel current multi-line buffer")
+                    print("  :reset          Clear session state")
+                    print("  :exit / exit    Quit REPL")
+                    continue
+                if stripped == ":vars":
+                    for name, val in interp.globals.items():
+                        if isinstance(val, LunFunction):
+                            print(f"  {name} = <fn {val.name}>")
+                        elif not callable(val):
+                            print(f"  {name} = {lun_to_str(val)}")
+                    continue
+                if stripped == ":reset":
+                    await interp.close_resources()
+                    interp = Interpreter()
+                    print("[repl] Session reset.")
+                    continue
+                if stripped.startswith(":load "):
+                    raw_path = _parse_repl_load_path(stripped[6:])
+                    if not raw_path:
+                        _err("Usage: :load <file.lun>")
+                        continue
+                    target = _resolve_lun_path(raw_path).resolve()
+                    if not target.exists():
+                        _err(f"File not found: {target}")
+                        continue
+                    prev_dir = interp.base_dir
+                    _load_dotenv_fallback(target.parent / ".env")
+                    interp.base_dir = target.parent
+                    try:
+                        await interp.run(_read_source(target))
+                        print(f"[repl] Loaded {target}")
+                    except Exception as exc:
+                        _err(f"{type(exc).__name__}: {exc}")
+                    finally:
+                        interp.base_dir = prev_dir
+                    continue
+                if not stripped:
+                    continue
+
             buffer_lines.append(line)
             source = "\n".join(buffer_lines)
             if _is_block_incomplete(source):
                 continue
             buffer_lines.clear()
 
-        try:
-            stmts = Parser(tokenize(source)).parse()
-            if len(stmts) == 1 and isinstance(stmts[0], ExprStmt):
-                result = await interp.eval_expr(stmts[0].expr, interp.globals)
-                if result is not None:
-                    print(lun_to_str(result))
-            else:
-                await interp.exec_block(stmts, interp.globals)
-        except Exception as exc:
-            print(f"[error] {type(exc).__name__}: {exc}")
+            try:
+                stmts = Parser(tokenize(source)).parse()
+                if len(stmts) == 1 and isinstance(stmts[0], ExprStmt):
+                    result = await interp.eval_expr(stmts[0].expr, interp.globals)
+                    if result is not None:
+                        print(lun_to_str(result))
+                else:
+                    await interp.exec_block(stmts, interp.globals)
+            except Exception as exc:
+                _err(f"{type(exc).__name__}: {exc}")
+    finally:
+        await interp.close_resources()
     return 0
 
 
@@ -475,49 +758,109 @@ def _pkg_status(dist_name: str, import_name: str) -> str:
         return "installed"
 
 
-def _cmd_doctor() -> int:
-    root = Path(__file__).resolve().parent
-    print(f"lun v{LUN_VERSION} Doctor")
-    print(f"  Python:         {sys.version.split()[0]} ({sys.executable})")
-    print(f"  Package dir:    {root}")
+def _safe_list_plugins() -> tuple[list[dict[str, Any]], str | None]:
+    try:
+        return list_plugins(), None
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
 
-    for filename in ("core.py", "discord_bridge.py", "transpiler.py", "cli.py", "plugin.py"):
-        status = "OK" if (root / filename).exists() else "MISSING"
-        print(f"  File {filename:<18} {status}")
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cwd_env = Path.cwd() / ".env"
+    _load_dotenv_fallback(cwd_env)
+
+    root = Path(__file__).resolve().parent
+    files_status = {
+        filename: (root / filename).exists()
+        for filename in ("core.py", "discord_bridge.py", "transpiler.py", "cli.py", "plugin.py")
+    }
 
     discord_status = _pkg_status("discord.py", "discord")
-    print(f"  discord.py:     {discord_status}")
+    layout_v2: Any = False
     if discord_status != "missing":
         try:
             import discord
-            print(f"  LayoutView V2:  {hasattr(discord.ui, 'LayoutView')}")
+            layout_v2 = hasattr(discord.ui, "LayoutView")
         except Exception as exc:
-            print(f"  LayoutView V2:  error ({exc})")
+            layout_v2 = f"error ({exc})"
 
-    print(f"  python-dotenv:  {_pkg_status('python-dotenv', 'dotenv')}")
-    print(f"  aiohttp:        {_pkg_status('aiohttp', 'aiohttp')}")
+    plugins, plugin_err = _safe_list_plugins()
+    dotenv_status = _pkg_status("python-dotenv", "dotenv")
+    aiohttp_status = _pkg_status("aiohttp", "aiohttp")
+    env_found = cwd_env.exists()
+    token_set = bool(os.getenv("DISCORD_TOKEN"))
+    guild_set = bool(os.getenv("DEV_GUILD_ID"))
 
-    plugins = list_plugins()
-    if plugins:
-        names = ", ".join(p["name"] for p in plugins)
+    if args.json:
+        payload = {
+            "version": LUN_VERSION,
+            "python": sys.version.split()[0],
+            "executable": sys.executable,
+            "sqlite3": sqlite3.sqlite_version,
+            "package_dir": str(root),
+            "files": files_status,
+            "packages": {
+                "discord.py": discord_status,
+                "layout_view_v2": layout_v2,
+                "python-dotenv": dotenv_status,
+                "aiohttp": aiohttp_status,
+            },
+            "plugins": plugins,
+            "plugin_error": plugin_err,
+            "env": {
+                "dotenv_file": str(cwd_env) if env_found else None,
+                "discord_token_set": token_set,
+                "dev_guild_id_set": guild_set,
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"lun v{LUN_VERSION} Doctor")
+    print(f"  Python:         {sys.version.split()[0]} ({sys.executable})")
+    print(f"  SQLite:         {sqlite3.sqlite_version}")
+    print(f"  Package dir:    {root}")
+
+    for filename, exists in files_status.items():
+        status = "OK" if exists else "MISSING"
+        print(f"  File {filename:<18} {status}")
+
+    print(f"  discord.py:     {discord_status}")
+    if discord_status != "missing":
+        print(f"  LayoutView V2:  {layout_v2}")
+    print(f"  python-dotenv:  {dotenv_status}")
+    print(f"  aiohttp:        {aiohttp_status}")
+
+    if plugin_err:
+        print(f"  Plugins:        error ({plugin_err})")
+    elif plugins:
+        names = ", ".join(str(p.get("name", "?")) for p in plugins)
         print(f"  Plugins:        {len(plugins)} ({names})")
     else:
         print("  Plugins:        0 installed")
 
-    env_file = Path(".env")
-    print(f"  .env file:      {'found' if env_file.exists() else 'not found'}")
-    print(f"  DISCORD_TOKEN:  {'set' if os.getenv('DISCORD_TOKEN') else 'missing'}")
-    print(f"  DEV_GUILD_ID:   {'set' if os.getenv('DEV_GUILD_ID') else 'not set (global sync)'}")
+    print(f"  .env file:      {'found' if env_found else 'not found'}")
+    print(f"  DISCORD_TOKEN:  {'set' if token_set else 'missing'}")
+    print(f"  DEV_GUILD_ID:   {'set' if guild_set else 'not set (global sync)'}")
     return 0
 
 
-def _cmd_plugins() -> int:
-    plugins = list_plugins()
+def _cmd_plugins(args: argparse.Namespace) -> int:
+    plugins, plugin_err = _safe_list_plugins()
+    if plugin_err:
+        _err(f"Failed to list plugins: {plugin_err}")
+        return 1
+    if args.json:
+        print(json.dumps(plugins, ensure_ascii=False, indent=2))
+        return 0
     if not plugins:
         print("[lun] No external plugins installed.")
         return 0
     for item in plugins:
-        print(f"  - {item['name']} [{item['kind']}] ({item['source']})")
+        name = item.get("name", "?")
+        kind = item.get("kind", "unknown")
+        source = item.get("source", "unknown")
+        print(f"  - {name} [{kind}] ({source})")
     return 0
 
 
@@ -525,16 +868,15 @@ def _cmd_plugins() -> int:
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.file)
     if target.exists() and not args.force:
-        print(f"[lun] {target} already exists (use --force to overwrite).")
+        _err(f"{target} already exists (use --force to overwrite).")
         return 1
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(TEMPLATES[args.template], encoding="utf-8")
+    _write_text_atomic(target, TEMPLATES[args.template])
     print(f"[lun] Created {args.template} template: {target}")
 
     if args.env:
         env_ex = target.parent / ".env.example"
         if not env_ex.exists() or args.force:
-            env_ex.write_text(ENV_EXAMPLE, encoding="utf-8")
+            _write_text_atomic(env_ex, ENV_EXAMPLE)
             print(f"[lun] Created {env_ex}")
         else:
             print(f"[lun] {env_ex} already exists (skipped).")
@@ -542,94 +884,160 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    entry = Path(args.file)
-    files, stmt_count, errors = check_project(entry)
-    if errors:
-        for path, msg in errors:
-            print(f"[lun:error] {path}: {msg}")
+    entry = _resolve_lun_path(args.file)
+    res = inspect_project(entry, run_lint=not args.no_lint)
+    lint_errors = [d for d in res.diagnostics if d.severity == "error"]
+    lint_warnings = [d for d in res.diagnostics if d.severity == "warning"]
+    failed = bool(res.errors or lint_errors or (args.strict and lint_warnings))
+
+    if args.json:
+        payload = {
+            "ok": not failed,
+            "entry": str(entry),
+            "files": [str(p) for p in res.files],
+            "entry_statements": res.entry_stmts,
+            "errors": [{"file": str(p), "message": m} for p, m in res.errors],
+            "diagnostics": [d.to_dict() for d in res.diagnostics],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 1 if failed else 0
+
+    for path, msg in res.errors:
+        _err(f"{path}: {msg}")
+    for d in res.diagnostics:
+        detail = f"[{d.scope}] ({d.kind}) {d.message}"
+        if d.severity == "error":
+            _err(detail)
+        else:
+            _warn(detail)
+
+    if failed:
         return 1
-    extra = f" + {len(files) - 1} imported module(s)" if len(files) > 1 else ""
-    print(f"[lun] OK: {entry} ({stmt_count} top-level statements{extra})")
+
+    extra = f" + {len(res.files) - 1} imported module(s)" if len(res.files) > 1 else ""
+    warn_note = f", {len(lint_warnings)} warning(s)" if lint_warnings else ""
+    print(f"[lun] OK: {entry} ({res.entry_stmts} top-level statements{extra}{warn_note})")
     return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    entry = Path(args.file)
+    entry = _resolve_lun_path(args.file)
     if not entry.exists():
-        print(f"[lun:error] File not found: {entry}")
+        _err(f"File not found: {entry}")
         return 1
     if args.watch:
-        return asyncio.run(_run_with_watch(entry, poll_interval=args.interval))
+        if args.interval < 0.1:
+            _err("--interval must be at least 0.1 seconds.")
+            return 1
+        return asyncio.run(
+            _run_with_watch(entry, poll_interval=args.interval, run_lint=not args.no_lint)
+        )
     asyncio.run(Interpreter().run_file(entry))
     return 0
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
-    src_path = Path(args.file)
+    src_path = _resolve_lun_path(args.file)
     if not src_path.exists():
-        print(f"[lun:error] File not found: {src_path}")
+        _err(f"File not found: {src_path}")
         return 1
-    source = src_path.read_text(encoding="utf-8")
+    source = _read_source(src_path)
 
     fmt = args.to
     if fmt == "python":
-        result = to_python(source)
+        result = to_python(
+            source,
+            source_name=src_path.name,
+            verify=not args.no_verify,
+            strict_const=args.strict_const,
+            plugin_dirs=args.plugin_dir,
+            standalone=not args.no_standalone,
+        )
         default_ext = ".py"
     elif fmt == "ast":
-        result = to_ast_json(source)
+        result = to_ast_json(source, compact=args.compact, include_stats=args.stats)
         default_ext = ".ast.json"
     else:
-        result = to_pretty_lun(source)
+        if _has_comments(source):
+            _warn(f"{src_path.name} contains comments that are not preserved by AST formatting.")
+        result = to_pretty_lun(source, verify=not args.no_verify)
         default_ext = ".formatted.lun"
 
     dest = Path(args.output) if args.output else src_path.with_suffix(default_ext)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(result, encoding="utf-8")
+    if dest.resolve() == src_path.resolve() and fmt == "lun" and _has_comments(source) and not args.force:
+        _err("Refusing to overwrite source containing comments. Pass --force to confirm.")
+        return 1
+    _write_text_atomic(dest, result)
     print(f"[lun] Built {src_path} -> {dest} ({len(result.splitlines())} lines)")
     return 0
 
 
 def _cmd_fmt(args: argparse.Namespace) -> int:
-    src_path = Path(args.file)
+    src_path = _resolve_lun_path(args.file)
     if not src_path.exists():
-        print(f"[lun:error] File not found: {src_path}")
+        _err(f"File not found: {src_path}")
         return 1
-    source = src_path.read_text(encoding="utf-8")
-    formatted = to_pretty_lun(source)
+    source = _read_source(src_path)
+    has_comments = _has_comments(source)
+    formatted = to_pretty_lun(source, verify=not args.no_verify)
 
     if args.check:
+        if has_comments:
+            _warn(f"{src_path}: contains comments that AST formatting would strip.")
         if source != formatted:
-            print(f"[lun:fmt] Needs formatting: {src_path}")
+            _err(f"[fmt] Needs formatting: {src_path}")
             return 1
         print(f"[lun:fmt] Already formatted: {src_path}")
         return 0
 
     if args.write:
-        src_path.write_text(formatted, encoding="utf-8")
+        if has_comments and not args.force:
+            _err(
+                f"{src_path} contains comments that AST formatting would strip. "
+                "Re-run with --force to format in place anyway."
+            )
+            return 1
+        if has_comments:
+            _warn(f"Stripped comments while formatting {src_path}.")
+        if formatted != source:
+            _write_text_atomic(src_path, formatted)
         print(f"[lun:fmt] Formatted in place: {src_path}")
         return 0
 
     if args.output:
         dest = Path(args.output)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(formatted, encoding="utf-8")
+        if dest.resolve() == src_path.resolve() and has_comments and not args.force:
+            _err(
+                f"{src_path} contains comments that AST formatting would strip. "
+                "Re-run with --force to overwrite."
+            )
+            return 1
+        if has_comments:
+            _warn(f"{src_path}: comments were not preserved in formatted output.")
+        _write_text_atomic(dest, formatted)
         print(f"[lun:fmt] Wrote formatted output: {dest}")
         return 0
 
+    if has_comments:
+        _warn(f"{src_path}: comments were not preserved in formatted output.")
     print(formatted, end="")
     return 0
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
     async def _run_once() -> None:
+        _load_dotenv_fallback(Path.cwd() / ".env")
         interp = Interpreter()
-        stmts = Parser(tokenize(args.code)).parse()
-        if len(stmts) == 1 and isinstance(stmts[0], ExprStmt):
-            res = await interp.eval_expr(stmts[0].expr, interp.globals)
-            if res is not None:
-                print(lun_to_str(res))
-        else:
-            await interp.exec_block(stmts, interp.globals)
+        try:
+            stmts = Parser(tokenize(args.code)).parse()
+            if len(stmts) == 1 and isinstance(stmts[0], ExprStmt):
+                res = await interp.eval_expr(stmts[0].expr, interp.globals)
+                if res is not None:
+                    print(lun_to_str(res))
+            else:
+                await interp.exec_block(stmts, interp.globals)
+        finally:
+            await interp.close_resources()
 
     asyncio.run(_run_once())
     return 0
@@ -653,35 +1061,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a .lun script or Discord bot")
     p_run.add_argument("file", help="Path to .lun file")
     p_run.add_argument("--watch", action="store_true", help="Auto-reload when .lun files change")
-    p_run.add_argument("--interval", type=float, default=1.0, help="Watch poll interval in seconds")
+    p_run.add_argument("--interval", type=float, default=1.0, help="Watch poll interval in seconds (>= 0.1)")
+    p_run.add_argument("--no-lint", action="store_true", help="Skip static AST lint checks in watch mode")
 
-    p_check = sub.add_parser("check", help="Check syntax of a .lun file and its local imports")
+    p_check = sub.add_parser("check", help="Check syntax and static diagnostics of a .lun project")
     p_check.add_argument("file", help="Path to .lun file")
+    p_check.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    p_check.add_argument("--no-lint", action="store_true", help="Run syntax check only")
+    p_check.add_argument("--json", action="store_true", help="Emit JSON check report")
 
     p_build = sub.add_parser("build", help="Transpile/export a .lun file")
     p_build.add_argument("file", help="Path to .lun file")
     p_build.add_argument("--to", choices=("python", "ast", "lun"), default="python", help="Target format")
     p_build.add_argument("-o", "--output", help="Output file path")
+    p_build.add_argument("--strict-const", action="store_true", help="Fail Python build on const reassignment")
+    p_build.add_argument("--no-verify", action="store_true", help="Skip generated Python/lun verification")
+    p_build.add_argument("--no-standalone", action="store_true", help="Omit __main__ runner for embeddable async main(bot)")
+    p_build.add_argument("--plugin-dir", action="append", default=None, help="Extra plugin directory (repeatable)")
+    p_build.add_argument("--compact", action="store_true", help="Minify JSON output for --to ast")
+    p_build.add_argument("--stats", action="store_true", help="Include AST node statistics for --to ast")
+    p_build.add_argument("--force", action="store_true", help="Allow overwriting source with comments when --to lun")
 
     p_fmt = sub.add_parser("fmt", help="Format a .lun file")
     p_fmt.add_argument("file", help="Path to .lun file")
     p_fmt.add_argument("-w", "--write", action="store_true", help="Format file in place")
     p_fmt.add_argument("-o", "--output", help="Write formatted output to another file")
     p_fmt.add_argument("--check", action="store_true", help="Exit with code 1 if file is not formatted")
+    p_fmt.add_argument("--force", action="store_true", help="Allow stripping comments when writing in place")
+    p_fmt.add_argument("--no-verify", action="store_true", help="Skip re-parse verification")
 
     p_eval = sub.add_parser("eval", help="Execute a quick inline .lun snippet")
     p_eval.add_argument("code", help="LunBOT code string")
 
     sub.add_parser("repl", help="Launch interactive lun REPL")
-    sub.add_parser("doctor", help="Inspect Python, packages, plugins, and environment setup")
-    sub.add_parser("plugins", help="List installed external lun plugins")
+
+    p_doctor = sub.add_parser("doctor", help="Inspect Python, packages, plugins, and environment setup")
+    p_doctor.add_argument("--json", action="store_true", help="Emit JSON report")
+
+    p_plugins = sub.add_parser("plugins", help="List installed external lun plugins")
+    p_plugins.add_argument("--json", action="store_true", help="Emit JSON list")
 
     return parser
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.command:
         parser.print_help()
@@ -695,20 +1120,20 @@ def main() -> int:
         "fmt": _cmd_fmt,
         "eval": _cmd_eval,
         "repl": lambda _a: asyncio.run(_run_repl()),
-        "doctor": lambda _a: _cmd_doctor(),
-        "plugins": lambda _a: _cmd_plugins(),
+        "doctor": _cmd_doctor,
+        "plugins": _cmd_plugins,
     }
 
     try:
         return handlers[args.command](args)
     except KeyboardInterrupt:
-        print("\n[lun] Stopped.")
+        print("\n[lun] Stopped.", file=sys.stderr)
         return 0
-    except (LunSyntaxError, LunRuntimeError) as exc:
-        print(f"[lun:error] {type(exc).__name__}: {exc}")
+    except (LunSyntaxError, LunRuntimeError, TranspileError) as exc:
+        _err(f"{type(exc).__name__}: {exc}")
         return 1
     except Exception as exc:
-        print(f"[lun:error] {type(exc).__name__}: {exc}")
+        _err(f"{type(exc).__name__}: {exc}")
         return 1
 
 
