@@ -2177,6 +2177,15 @@ class Interpreter:
         res = callee(*args)
         return await res if inspect.isawaitable(res) else res
 
+    async def use_module(self, name: str) -> dict[str, Any]:
+        if name not in self.modules:
+            from .package_manager import ensure_python_plugin
+
+            await ensure_python_plugin(self, name)
+        if name not in self.modules:
+            raise LunRuntimeError(f"Unknown lun module or plugin: {name}", "ImportError")
+        return self.modules[name](self)
+
     @staticmethod
     def _callable_positional_count(fn: Any) -> int | None:
         try:
@@ -2326,9 +2335,7 @@ class Interpreter:
                 bind_name = node.alias or Path(node.module).stem
                 env.define(bind_name, mod)
             else:
-                if node.module not in self.modules:
-                    raise LunRuntimeError(f"Unknown lun module: {node.module}", "ImportError")
-                mod = self.modules[node.module](self)
+                mod = await self.use_module(node.module)
                 env.define(node.alias or node.module, mod)
         elif isinstance(node, Let):
             env.define(node.name, await self.eval_expr(node.expr, env), is_const=node.is_const)

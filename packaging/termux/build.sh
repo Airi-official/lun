@@ -32,11 +32,11 @@ SITE_ROOT="$PACKAGE_ROOT$TERMUX_PREFIX/lib/lun-lang"
 mkdir -p \
     "$SITE_ROOT" \
     "$PACKAGE_ROOT$TERMUX_PREFIX/bin" \
-    "$PACKAGE_ROOT$TERMUX_PREFIX/share/doc/lun-lang"
+    "$PACKAGE_ROOT$TERMUX_PREFIX/share/doc/lun"
 cp -R "$REPO_ROOT/src/lun" "$SITE_ROOT/"
 find "$SITE_ROOT/lun" -type d -name __pycache__ -prune -exec rm -r -- {} +
 find "$SITE_ROOT/lun" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
-cp "$REPO_ROOT/LICENSE" "$PACKAGE_ROOT$TERMUX_PREFIX/share/doc/lun-lang/copyright"
+cp "$REPO_ROOT/LICENSE" "$PACKAGE_ROOT$TERMUX_PREFIX/share/doc/lun/copyright"
 
 cat >"$PACKAGE_ROOT$TERMUX_PREFIX/bin/lun" <<'LAUNCHER'
 #!/data/data/com.termux/files/usr/bin/sh
@@ -49,7 +49,7 @@ LAUNCHER
 CONTROL_DIR="$PACKAGE_ROOT/DEBIAN"
 mkdir -p "$CONTROL_DIR"
 cat >"$CONTROL_DIR/control" <<CONTROL
-Package: lun-lang
+Package: lun
 Version: $SOURCE_VERSION
 Section: interpreters
 Priority: optional
@@ -64,8 +64,8 @@ find "$PACKAGE_ROOT" -type d -exec chmod 755 {} +
 find "$PACKAGE_ROOT" -type f -exec chmod 644 {} +
 chmod 755 "$PACKAGE_ROOT$TERMUX_PREFIX/bin/lun"
 mkdir -p "$OUTPUT_DIR"
-PACKAGE_FILE="$OUTPUT_DIR/lun-lang_${SOURCE_VERSION}_all.deb"
+PACKAGE_FILE="$OUTPUT_DIR/lun_${SOURCE_VERSION}_all.deb"
 dpkg-deb --build --root-owner-group "$PACKAGE_ROOT" "$PACKAGE_FILE"
 printf 'Built %s\n' "$PACKAGE_FILE"
 printf 'Install locally with: apt install %s\n' "$PACKAGE_FILE"
-printf 'For pkg install lun-lang, publish this package in a configured Termux APT repository.\n'
+printf 'For pkg install lun, publish this package in a configured Termux APT repository.\n'

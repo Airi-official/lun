@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ from .core import (
     lun_to_str,
     tokenize,
 )
+from .package_manager import list_project_plugins, upgrade_project_plugins
 from .plugin import list_plugins
 from .transpiler import (
     Diagnostic,
@@ -794,7 +796,11 @@ def _pkg_status(dist_name: str, import_name: str) -> str:
 
 def _safe_list_plugins() -> tuple[list[dict[str, Any]], str | None]:
     try:
-        return list_plugins(), None
+        installed = list_plugins()
+        project = list_project_plugins(Path.cwd())
+        project_names = {item["name"] for item in project}
+        installed = [item for item in installed if item.get("name") not in project_names]
+        return installed + project, None
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
 
@@ -806,7 +812,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parent
     files_status = {
         filename: (root / filename).exists()
-        for filename in ("core.py", "discord_bridge.py", "transpiler.py", "cli.py", "plugin.py")
+        for filename in (
+            "core.py",
+            "discord_bridge.py",
+            "transpiler.py",
+            "cli.py",
+            "plugin.py",
+            "package_manager.py",
+        )
     }
 
     discord_status = _pkg_status("discord.py", "discord")
@@ -894,7 +907,32 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
         name = item.get("name", "?")
         kind = item.get("kind", "unknown")
         source = item.get("source", "unknown")
-        print(f"  - {name} [{kind}] ({source})")
+        version = f" v{item['version']}" if item.get("version") else ""
+        status = " [missing locally]" if item.get("installed") is False else ""
+        print(f"  - {name}{version} [{kind}] ({source}){status}")
+    return 0
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    upgrade_self = not args.plugins_only
+    upgrade_plugins = not args.self_only
+
+    if upgrade_self:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", "lun"],
+            check=False,
+        )
+        if result.returncode:
+            _err(f"Could not upgrade Lun (pip exited with status {result.returncode}).")
+            return result.returncode
+        print("[lun] Runtime upgrade complete.")
+
+    if upgrade_plugins:
+        updated = asyncio.run(upgrade_project_plugins(Path.cwd()))
+        if updated:
+            print(f"[lun] Updated locked plugins: {', '.join(updated)}")
+        else:
+            print("[lun] No project-locked plugins to update.")
     return 0
 
 
@@ -1153,8 +1191,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Inspect Python, packages, plugins, and environment setup")
     p_doctor.add_argument("--json", action="store_true", help="Emit JSON report")
 
-    p_plugins = sub.add_parser("plugins", help="List installed external lun plugins")
+    p_plugins = sub.add_parser("plugins", help="List installed and project-locked plugins")
     p_plugins.add_argument("--json", action="store_true", help="Emit JSON list")
+
+    p_upgrade = sub.add_parser("upgrade", help="Upgrade Lun and project-locked plugins")
+    upgrade_target = p_upgrade.add_mutually_exclusive_group()
+    upgrade_target.add_argument("--self-only", action="store_true", help="Upgrade only the Lun runtime")
+    upgrade_target.add_argument("--plugins-only", action="store_true", help="Upgrade only locked plugins")
 
     return parser
 
@@ -1177,6 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
         "repl": lambda _a: asyncio.run(_run_repl()),
         "doctor": _cmd_doctor,
         "plugins": _cmd_plugins,
+        "upgrade": _cmd_upgrade,
     }
 
     try:

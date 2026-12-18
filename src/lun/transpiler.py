@@ -720,7 +720,7 @@ class PythonTranspiler:
                     else node.module
                 )
                 bind = _py_ident(node.alias or default_bind)
-                main_lines.append(f"{pad}{bind} = _lun_use_module({node.module!r})")
+                main_lines.append(f"{pad}{bind} = await _lun_use_module({node.module!r})")
         elif isinstance(node, Let):
             main_lines.append(f"{pad}{_py_ident(node.name)} = {self._expr(node.expr)}")
         elif isinstance(node, AssignTarget):
@@ -893,11 +893,8 @@ class PythonTranspiler:
             "        return fn",
             "    return _decorate",
             "",
-            "def _lun_use_module(name):",
-            "    builder = _interp.modules.get(name)",
-            "    if builder is None:",
-            "        raise LunRuntimeError(f\"Unknown module or plugin: '{name}'. Run `lun plugins` to inspect installed plugins.\", 'ImportError')",
-            "    return builder(_interp)",
+            "async def _lun_use_module(name):",
+            "    return await _interp.use_module(name)",
             "",
             "def _lun_add(l, r):",
             "    return f'{lun_to_str(l)}{lun_to_str(r)}' if _b_isinstance(l, _b_str) or _b_isinstance(r, _b_str) else l + r",

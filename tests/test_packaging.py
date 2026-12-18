@@ -13,9 +13,9 @@ ROOT = Path(__file__).parents[1]
 
 def test_python_distribution_version_is_centralized():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert lun.__version__ == "2.3.5.0.2-alpha"
+    assert lun.__version__ == "2.4.0"
     assert LUN_VERSION == lun.__version__
-    assert 'name = "lun-lang"' in pyproject
+    assert 'name = "lun"' in pyproject
     assert 'dynamic = ["version"]' in pyproject
     assert 'path = "src/lun/__init__.py"' in pyproject
 
@@ -23,7 +23,7 @@ def test_python_distribution_version_is_centralized():
 def test_npm_manifest_exposes_lun_and_valid_release_version():
     manifest = json.loads((ROOT / "packaging/npm/package.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "lun-lang"
-    assert manifest["version"] == "2.3.5-alpha.0.2"
+    assert manifest["version"] == "2.4.0"
     assert manifest["bin"]["lun"] == "bin/lun.js"
     assert "LICENSE" in manifest["files"]
     assert manifest.get("dependencies", {}) == {}
@@ -54,7 +54,7 @@ def test_termux_builder_creates_installable_deb(tmp_path):
         capture_output=True,
         text=True,
     )
-    package = output_dir / "lun-lang_2.3.5.0.2-alpha_all.deb"
+    package = output_dir / "lun_2.4.0_all.deb"
     assert package.is_file()
     control = subprocess.run(
         [dpkg_deb, "--field", str(package)],
@@ -62,8 +62,8 @@ def test_termux_builder_creates_installable_deb(tmp_path):
         capture_output=True,
         text=True,
     ).stdout
-    assert "Package: lun-lang" in control
-    assert "Version: 2.3.5.0.2-alpha" in control
+    assert "Package: lun" in control
+    assert "Version: 2.4.0" in control
     assert "Architecture: all" in control
     contents = subprocess.run(
         [dpkg_deb, "--contents", str(package)],

@@ -3,9 +3,9 @@ requires = ["hatchling>=1.18"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lun-lang"
+name = "lun"
 dynamic = ["version"]
-description = "LunBOT scripting language, async runtime, CLI, and Discord Components V2 plugin"
+description = "Lun scripting language, async runtime, CLI, and plugin system"
 readme = "README.md"
 requires-python = ">=3.10"
 # Keeps compatibility with Hatchling >=1.18 (see Gotchas for PEP 639 migration on newer Hatchling)
@@ -26,7 +26,7 @@ keywords = [
     "lun",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -116,6 +116,9 @@ exclude = [
     "lun_store.json",
     "*.ast.json",
     "*.formatted.lun",
+    "lun.lock",
+    ".lun/packages",
+    ".lun/packages/**",
     "**/__pycache__",
     "**/*.py[cod]",
     "dist",
