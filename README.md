@@ -23,6 +23,7 @@
 - [CLI Command Reference](#cli-command-reference)
 - [Transpiler, AST, and Formatter](#transpiler-ast-and-formatter)
 - [Release and Distribution](docu/release-and-distribution.md)
+- [Development Roadmap](docu/roadmap.md)
 - [Update Notes](docu/Update.md)
 - [Using as a `discord.py` Plugin](#using-as-a-discordpy-plugin)
 - [Building an External Plugin (`lun.plugins`)](#building-an-external-plugin-lunplugins)
@@ -613,7 +614,8 @@ lun/
 ├── LICENSE
 ├── docu/
 │   ├── Update.md
-│   └── release-and-distribution.md
+│   ├── release-and-distribution.md
+│   └── roadmap.md
 ├── examples/
 │   └── web_api.lun
 ├── packaging/
