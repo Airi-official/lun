@@ -55,10 +55,10 @@ async function main() {
   if (!python) {
     const installCommand =
       process.platform === "win32"
-        ? "py -3 -m pip install lun-lang"
-        : "python3 -m pip install lun-lang";
+        ? "py -3 -m pip install lun"
+        : "python3 -m pip install lun";
     process.stderr.write(
-      "lun requires Python 3.10+ with the lun-lang runtime installed.\n" +
+      "lun requires Python 3.10+ with the Python runtime package installed.\n" +
         `Install it with: ${installCommand}\n` +
         "Set LUN_PYTHON to select a specific Python executable.\n",
     );

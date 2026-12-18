@@ -2,51 +2,54 @@
 
 ## Canonical Version
 
-The canonical release version is `2.3.5.0.2-alpha`, defined once in
+The canonical stable release version is `2.4.0`, defined once in
 `src/lun/__init__.py`. Hatch reads it through `pyproject.toml`, and the CLI
-imports the same value. The Python distribution is named `lun-lang`; the
-Python import package and command remain `lun`.
+imports the same value. The Python distribution, import package, and command
+are named `lun`. The npm launcher remains `lun-lang` because the npm name
+`lun` is already registered by another publisher.
 
-The version string is valid PEP 440. Python wheel filenames may normalize the
-`-alpha` suffix to `a0`, while the package metadata retains the canonical
-version. npm requires strict SemVer, so its corresponding prerelease version
-is `2.3.5-alpha.0.2`.
+`2.4.0` is valid for both PEP 440 and npm SemVer.
+
+The stable 2.x line follows Semantic Versioning: compatible `.lun`, CLI, and
+plugin API additions use minor releases; compatible fixes use patch releases;
+breaking changes require a new major version. The `lun.plugins` entry-point
+contract is supported throughout 2.x.
 
 ## Package Targets
 
 | Target | Package / command | Runtime requirement |
 |---|---|---|
-| PyPI | `lun-lang`; `lun` console command | Python 3.10+; core has no runtime dependencies |
-| npm | `lun-lang`; `lun` executable | Node 16+ plus Python 3.10+ with `lun-lang` installed |
-| Termux | `lun-lang` `.deb`; `lun` executable | Termux `python` package |
+| PyPI | `lun`; `lun` console command | Python 3.10+; core has no runtime dependencies |
+| npm | `lun-lang`; `lun` executable | Node 16+ plus Python 3.10+ with `lun` installed |
+| Termux | `lun` `.deb`; `lun` executable | Termux `python` package |
 
 Install the Python core and optional Discord Components V2 support with:
 
 ```sh
-python3 -m pip install lun-lang
-python3 -m pip install "lun-lang[discord-v2]"
+python3 -m pip install lun
+python3 -m pip install "lun[discord-v2]"
 ```
 
 The npm launcher delegates to `python -m lun`. It does not bundle or install a
 second interpreter:
 
 ```sh
-python3 -m pip install lun-lang
+python3 -m pip install lun
 npm install --global lun-lang
 ```
 
-On Windows, use `py -3 -m pip install lun-lang`. Set `LUN_PYTHON` to select a
+On Windows, use `py -3 -m pip install lun`. Set `LUN_PYTHON` to select a
 non-default Python executable.
 
 Build a local Termux-compatible package with:
 
 ```sh
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun-lang_2.3.5.0.2-alpha_all.deb
+apt install ./packaging/termux/dist/lun_2.4.0_all.deb
 ```
 
 The script builds a `.deb`; it does not publish an APT repository. `pkg install
-lun-lang` requires the `.deb` to be uploaded to a signed Termux APT repository
+lun` requires the `.deb` to be uploaded to a signed Termux APT repository
 and its package index to be published.
 
 ## Publication Status
@@ -54,7 +57,7 @@ and its package index to be published.
 The packaging configuration and local build paths are prepared, but no
 registry/repository publication has been performed:
 
-- The Python wheel builds with the `lun-lang` project name and the canonical
+- The Python wheel builds with the `lun` project name and the canonical
   version metadata.
 - The npm tarball can be previewed with `npm pack --dry-run` from
   `packaging/npm/`; it has not been published to npm.
@@ -93,3 +96,19 @@ fn sync_for_guild(client, server) {
     client.tree.sync(guild=server)
 }
 ```
+
+## Project Plugin Management
+
+When `use <plugin_name>` names an unavailable module, Lun installs the
+same-named Python distribution into `.lun/packages/`, verifies its
+`lun.plugins` entry point, and records the resolved artifacts and SHA-256
+hashes in the project-root `lun.lock`. Commit `lun.lock` for reproducible
+installs. This is automatic and executes third-party Python code; only run
+scripts from trusted sources. Plugins run in Lun's Python process and are not
+a security sandbox; incompatible dependency versions may conflict. Set
+`LUN_NO_AUTO_INSTALL=1` to disable automatic installation.
+Automatic installation requires pip 22.2 or newer.
+
+`lun upgrade --plugins-only` refreshes locked plugins. npm packages are not
+loaded into the Python runtime; a separate plugin protocol is planned before
+adding that capability.

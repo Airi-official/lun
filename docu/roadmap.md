@@ -1,6 +1,6 @@
 # Development Roadmap
 
-This document proposes a development sequence for Lun after `2.3.5.0.2-alpha`.
+This document proposes a development sequence for Lun after `2.4.0`.
 It is a planning document, not a release commitment. New language behavior should
 not be described as available until the interpreter and transpiler implement it
 consistently and the relevant tests pass.
@@ -21,7 +21,7 @@ of large modules:
 - `plugin.py` handles plugin discovery and registration as well as attaching,
   detaching, and reloading scripts on an existing Discord bot.
 
-The repository currently has 24 pytest tests covering packaging, CLI, runtime,
+The repository currently has 30 pytest tests covering packaging, CLI, runtime,
 `web`, and `term`. The update notes record 11 outstanding Ruff findings in
 existing source areas; re-run Ruff on the current checkout before treating that
 count as a live baseline.
@@ -161,6 +161,11 @@ release.
 
 ### Longer-term
 
+- Define a versioned plugin protocol and host for npm/Node plugins, including
+  process isolation, JSON-compatible value conversion, timeouts, and lifecycle
+  cleanup before allowing Node packages into `.lun` scripts.
+- Add package signature/provenance checks and platform-aware lockfile hashes
+  for project plugins.
 - Add a native `.lun` test runner with async tests, assertions, fixtures, and
   deterministic output.
 - Preserve comments and source locations through formatting and diagnostics
@@ -192,7 +197,8 @@ release.
    compatibility facades.
 6. **Modularize integrations.** Split Discord component builders, wrappers,
    and bot lifecycle; split plugin discovery from attachment and cleanup.
-   Gate each step on focused regression tests.
+   Define an npm plugin host protocol only after isolation and serialization
+   requirements are specified. Gate each step on focused regression tests.
 7. **Ship developer-facing features.** Prioritize `lun test`, editor support,
    and richer Discord test fixtures after parser/runtime interfaces stabilize.
 

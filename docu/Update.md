@@ -1,5 +1,32 @@
 # Update Notes
 
+## 2026-12-18 — `2.4.0`
+
+### Stable packaging and CLI
+
+- Promoted the canonical version to stable `2.4.0` and renamed the PyPI
+  distribution to `lun`, enabling `pip install lun`. The npm launcher remains
+  `lun-lang` because `lun` is already registered on npm.
+- Added `lun upgrade` for the runtime and project-locked plugins, with
+  `--self-only` and `--plugins-only` scopes.
+- Added GitHub Actions tests for Python 3.10–3.14 and focused Ruff checks for
+  the new package manager and its regression tests.
+- Added project-local automatic Python plugin installation on `use
+  <plugin_name>`. Only packages exposing the matching `lun.plugins` entry point
+  are accepted. Resolved package versions and SHA-256 hashes are recorded in
+  `lun.lock`; package files are cached under `.lun/packages/`.
+- Added `LUN_NO_AUTO_INSTALL=1` to disable runtime installation. Scripts that
+  use automatic plugin installation should only be run when trusted.
+- Transpiled Python now uses the same asynchronous module loader and plugin
+  manager as interpreted `.lun` scripts.
+- npm package installation remains a Python CLI launcher; an npm-to-Lun plugin
+  bridge is deferred until a separate protocol is designed.
+
+### Publication status
+
+- The stable Python, npm, and Termux package metadata is prepared locally.
+  Nothing has been published to PyPI, npm, or a Termux APT repository.
+
 ## 2026-12-18 — `2.3.5.0.2-alpha`
 
 ### Runtime and developer tools

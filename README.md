@@ -1,6 +1,6 @@
 # lun
 
-**Lun scripting language (`v2.3.5.0.2-alpha`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The **core runtime, transpiler, JSON store, and SQLite wrapper run purely on the Python standard library** with zero external dependencies required.
+**Lun scripting language (`v2.4.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The core runtime has no third-party runtime dependencies; optional integrations and plugins can be installed when needed.
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
@@ -42,6 +42,7 @@
   - `store` — Key-value JSON store with atomic writes (`fsync` + `os.replace`) and automatic corrupt-file backups.
   - `sqlite` — Async SQLite wrapper with WAL mode (plus fallback), foreign keys, and `transaction()` support.
 - **Full CLI and Static Checker:** Includes `--watch` hot-reload, static linting for common errors/warnings (`const` reassignment, `return` outside functions, hardcoded tokens), an interactive REPL, a formatter, and `lun doctor`.
+- **Project Plugin Manager:** `use plugin_name` can install a matching Python Lun plugin automatically, lock package hashes in `lun.lock`, and cache files per project. Use `lun plugins` to inspect plugins and `lun upgrade` to update them.
 - **Built-in Transpiler:** Compile `.lun` scripts into standalone or embeddable (`--no-standalone`) **Async Python (`.py`)**, export **AST JSON**, and format `.lun` source code.
 
 ---
@@ -52,7 +53,7 @@
 Best for general scripting, HTTP requests, JSON store, SQLite, and CLI tools.
 
 ```bash
-pip install lun-lang
+pip install lun
 ```
 
 ### 2. With Discord Bot Support
@@ -66,21 +67,20 @@ pip install lun-lang
 
 ```bash
 # Discord support (2.3+)
-pip install "lun-lang[discord]"
+pip install "lun[discord]"
 
 # Discord native Components V2 (discord.py 2.6+)
-pip install "lun-lang[discord-v2]"
+pip install "lun[discord-v2]"
 
-# Install the current prerelease from GitHub
-pip install "lun-lang @ git+https://github.com/Airi-official/lun.git"
+# Install the current source from GitHub (until the PyPI release is published)
+pip install "lun @ git+https://github.com/Airi-official/lun.git"
 
 # Update to the latest commit
-pip install --upgrade lun-lang
+pip install --upgrade lun
 ```
 
-> **Registry status:** Packaging metadata and launchers are prepared in this
-> repository, but PyPI/npm publication has not been performed. Until a release
-> is published, install Python from the Git repository with the command above.
+> **Registry status:** Stable package metadata is prepared, but PyPI/npm
+> publication has not been performed yet.
 
 ### npm launcher
 
@@ -88,14 +88,14 @@ The npm package exposes the same `lun` command by forwarding to Python 3.10+.
 Install the runtime and launcher (the npm package must first be published):
 
 ```bash
-python3 -m pip install lun-lang
+python3 -m pip install lun
 npm install --global lun-lang
 lun --version
 ```
 
 Set `LUN_PYTHON` if Python is installed under a non-default executable path.
-The canonical project version is `2.3.5.0.2-alpha`; npm uses the SemVer-valid
-equivalent `2.3.5-alpha.0.2`. The launcher package is in `packaging/npm/`.
+The Python distribution is `lun`; the separately published npm launcher
+remains `lun-lang`. Both target version `2.4.0`.
 
 ### Termux package
 
@@ -103,11 +103,11 @@ Build a local `.deb` package on Termux or a Linux host with `dpkg-deb`:
 
 ```bash
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun-lang_2.3.5.0.2-alpha_all.deb
+apt install ./packaging/termux/dist/lun_2.4.0_all.deb
 ```
 
 The `.deb` includes the Python runtime source and depends on Termux's `python`
-package. `pkg install lun-lang` becomes available only after the package is
+package. `pkg install lun` becomes available only after the package is
 published to a Termux APT repository configured on the device.
 
 See [Release and Distribution](docu/release-and-distribution.md) for registry
@@ -137,8 +137,11 @@ lun check bot.lun
 # 4. Run the bot with watch mode (auto-restarts on file changes)
 lun run bot.lun --watch
 
-# 5. List installed external plugins
+# 5. Inspect installed and project-locked plugins
 lun plugins
+
+# 6. Upgrade Lun and project-locked plugins when desired
+lun upgrade
 ```
 
 Create a plain script or a slash-only bot (with privileged intents disabled):
@@ -492,7 +495,7 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 
 | Command | Usage & Key Flags |
 |---|---|
-| `lun -v` / `--version` | Show version (`lun v2.3.5.0.2-alpha`) |
+| `lun -v` / `--version` | Show version (`lun v2.4.0`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
 | `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
@@ -501,7 +504,8 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 | `lun eval "<code>"` | Execute a quick inline `.lun` snippet, e.g. `lun eval "2 ** 3 ** 2"` |
 | `lun repl` | Launch interactive REPL (commands: `:help`, `:vars`, `:load <file>`, `:cancel`, `:reset`, `:exit` / `exit`) |
 | `lun doctor` | Inspect Python, SQLite, packages, LayoutView V2, plugins, and `.env` (`--json`) |
-| `lun plugins` | List installed external plugins (`--json`) |
+| `lun plugins` | List installed and project-locked plugins (`--json`) |
+| `lun upgrade` | Upgrade Lun and project-locked plugins (`--self-only`, `--plugins-only`) |
 
 ### Check & Format Examples
 
@@ -582,14 +586,18 @@ await welcome_mod.main(attached_bot=bot)
 Register an entry point in your plugin's `pyproject.toml`:
 
 ```toml
+[project]
+name = "lun-example-hello"
+version = "1.0.0"
+
 [project.entry-points."lun.plugins"]
-hello = "lun_hello:build_module"
+lun_example_hello = "lun_example_hello:build_module"
 ```
 
 Expose a `build_module(interp)` callable returning a `dict` of functions/values to expose in `.lun` scripts:
 
 ```python
-# lun_hello.py
+# lun_example_hello.py
 def build_module(interp):
     return {
         "version": "1.0.0",
@@ -597,13 +605,30 @@ def build_module(interp):
     }
 ```
 
-Install the plugin (`pip install -e .`), verify it with `lun plugins`, and import it from `.lun`:
+Publish the plugin distribution on PyPI using the same normalized name as its
+entry point (for this example, `lun-example-hello`). When a script runs
+`use lun_example_hello`, Lun
+installs that distribution without prompting, verifies its `lun.plugins`
+entry point, and records the resolved versions and SHA-256 hashes in the
+project's `lun.lock`. Keep that lockfile under version control; installed
+packages are cached under `.lun/packages/`.
+
+The package must return a dictionary of names to values/callables through its
+entry-point builder. Ordinary Python libraries are not automatically treated
+as Lun plugins. `LUN_NO_AUTO_INSTALL=1` disables installation during script
+execution. Plugin auto-installation requires pip 22.2 or newer for hashed
+installation reports. Plugins execute in the Lun process and are not
+sandboxed. npm packages are not Python plugins in 2.4.0; a Node-to-Lun bridge
+is a separately planned feature.
+
+For local development, install the plugin (`pip install -e .`), verify it with
+`lun plugins`, and import it from `.lun`:
 
 ```js
-use hello
+use lun_example_hello
 
-print(hello.version)
-print(hello.greet("Sairi"))
+print(lun_example_hello.version)
+print(lun_example_hello.greet("Sairi"))
 ```
 
 ---
@@ -631,7 +656,8 @@ lun/
         ├── transpiler.py      # AST -> Async Python, AST JSON, Formatter, Static Analyzer
         ├── cli.py             # CLI commands, watch mode, REPL, doctor
         ├── discord_bridge.py  # discord.py & Components V2 bridge
-        └── plugin.py          # Entry-point & plugin loader
+        ├── plugin.py          # Entry-point & plugin loader
+        └── package_manager.py # Auto-install, lockfile, and plugin upgrades
 ```
 
 ```bash
