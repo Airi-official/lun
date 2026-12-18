@@ -8,40 +8,70 @@ version = "2.2.0"
 description = "LunBOT scripting language, async runtime, CLI, and Discord Components V2 plugin"
 readme = "README.md"
 requires-python = ">=3.10"
+# Keeps compatibility with Hatchling >=1.18 (see Gotchas for PEP 639 migration on newer Hatchling)
 license = { text = "MIT" }
 authors = [
-    { name = "Sairi" }
+    { name = "Sairi" },
 ]
-keywords = ["discord", "discord.py", "components-v2", "dsl", "plugin", "bot", "lun"]
+keywords = [
+    "discord",
+    "discord.py",
+    "components-v2",
+    "dsl",
+    "transpiler",
+    "sqlite",
+    "async",
+    "plugin",
+    "bot",
+    "lun",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Chat",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Software Development :: Interpreters",
 ]
-# Core runtime works with Python stdlib only
+# Core runtime, CLI, transpiler, JSON store, and SQLite wrapper use Python stdlib only
 dependencies = []
 
 [project.optional-dependencies]
+env = [
+    "python-dotenv>=1.0.0",
+]
 discord = [
     "discord.py>=2.3.0",
     "aiohttp>=3.9.0",
-    "python-dotenv>=1.0.0",
+    "lun[env]",
 ]
-env = ["python-dotenv>=1.0.0"]
-all = [
-    "discord.py>=2.3.0",
+discord-v2 = [
+    "discord.py>=2.6.0",
     "aiohttp>=3.9.0",
-    "python-dotenv>=1.0.0",
+    "lun[env]",
+]
+all = [
+    "lun[discord,env]",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.6",
 ]
 
 [project.scripts]
 lun = "lun.cli:main"
+
+# External plugins can register themselves under this entry-point group:
+# [project.entry-points."lun.plugins"]
+# my_plugin = "my_lun_plugin:register"
 
 [project.urls]
 Homepage = "https://github.com/Airi-official/lun"
@@ -50,3 +80,57 @@ Issues = "https://github.com/Airi-official/lun/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lun"]
+exclude = [
+    "**/__pycache__",
+    "**/*.py[cod]",
+    "**/*.bak",
+    "**/*.db",
+    "**/*.db-wal",
+    "**/*.db-shm",
+    "**/*.sqlite",
+    "**/*.sqlite3",
+    "**/.env",
+]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    ".env",
+    ".env.local",
+    ".env.dev",
+    ".env.development",
+    ".env.prod",
+    ".env.production",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.corrupt.bak",
+    "*.bak",
+    "bot_data.json",
+    "lun_store.json",
+    "*.ast.json",
+    "*.formatted.lun",
+    "**/__pycache__",
+    "**/*.py[cod]",
+    "dist",
+    "build",
+    "*.egg-info",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = [
+    "E501", # Long lines inside embedded .lun templates and generated runtime headers
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+addopts = "-q"
