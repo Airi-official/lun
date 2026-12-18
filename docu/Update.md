@@ -27,7 +27,7 @@
 - The stable Python, npm, and Termux package metadata is prepared locally.
   Nothing has been published to PyPI, npm, or a Termux APT repository.
 
-## 2026-12-18 — `2.3.5.0.2-alpha`
+## 2025-12-18 — `2.3.5.0.2-alpha`
 
 ### Runtime and developer tools
 
@@ -48,7 +48,7 @@
   SemVer version is `2.3.5-alpha.0.2`.
 - The Python package, npm launcher, and Termux package have not been published.
 
-## 2026-12-18 — `2.3.5.0.1-alpha`
+## 2023-3-18 — `2.3.5.0.1-alpha`
 
 ### Release identity and packaging
 
