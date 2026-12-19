@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title description">
+  <title id="title">Lun scripting language</title>
+  <desc id="description">A project card for Lun, an async scripting language for automation, Discord bots, and developer tools.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#10152b"/>
+      <stop offset="1" stop-color="#25265c"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c5f7ff"/>
+      <stop offset="1" stop-color="#8f9bff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="360" rx="28" fill="url(#background)"/>
+  <circle cx="1020" cy="170" r="104" fill="url(#moon)"/>
+  <circle cx="1065" cy="128" r="104" fill="#202354"/>
+  <circle cx="870" cy="86" r="4" fill="#e7f7ff"/>
+  <circle cx="1110" cy="278" r="5" fill="#e7f7ff"/>
+  <circle cx="785" cy="258" r="3" fill="#b9c9ff"/>
+  <rect x="64" y="58" width="64" height="64" rx="18" fill="#798cff"/>
+  <path d="M96 72v36m-12-12 12 12 12-12" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"/>
+  <text x="64" y="202" fill="#f3f5ff" font-family="Inter,Segoe UI,sans-serif" font-size="76" font-weight="700">Lun</text>
+  <text x="67" y="246" fill="#c7d0ff" font-family="Inter,Segoe UI,sans-serif" font-size="25">Async scripting for useful things.</text>
+  <text x="67" y="292" fill="#9eacd9" font-family="Inter,Segoe UI,sans-serif" font-size="18">Discord bots  ·  Automation  ·  CLI tools  ·  Python-powered</text>
+  <rect x="64" y="315" width="76" height="28" rx="14" fill="#313b70"/>
+  <text x="82" y="335" fill="#e5eaff" font-family="Inter,Segoe UI,sans-serif" font-size="14" font-weight="600">v2.6.0</text>
+</svg>

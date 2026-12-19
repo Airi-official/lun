@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import difflib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -34,6 +36,7 @@ from .core import (
     Interpreter,
     Let,
     ListLiteral,
+    Literal,
     LunFunction,
     LunRuntimeError,
     LunSyntaxError,
@@ -46,6 +49,7 @@ from .core import (
     TryCatch,
     Unary,
     Use,
+    Var,
     While,
     _load_dotenv_fallback,
     _reset_color_mode,
@@ -970,6 +974,74 @@ def _snapshot_mtimes(paths: list[Path]) -> dict[Path, int]:
     return snap
 
 
+def _check_watch_paths(result: ProjectCheckResult) -> list[Path]:
+    return list(dict.fromkeys([*result.files, *(path for path, _ in result.errors)]))
+
+
+def _report_check_result(
+    entry: Path, res: ProjectCheckResult, *, strict: bool, prefix: str = "[lun]"
+) -> bool:
+    lint_errors = [d for d in res.diagnostics if d.severity == "error"]
+    lint_warnings = [d for d in res.diagnostics if d.severity == "warning"]
+    failed = bool(res.errors or lint_errors or (strict and lint_warnings))
+
+    for path, msg in res.errors:
+        try:
+            source = _read_source(path)
+        except OSError:
+            _err(f"{path}: {msg}")
+        else:
+            _render_source_diagnostic(msg, source, str(path))
+    for d in res.diagnostics:
+        detail = f"[{d.scope}] ({d.kind}) {d.message}"
+        if d.severity == "error":
+            _err(detail)
+        else:
+            _warn(detail)
+
+    if not failed:
+        extra = f" + {len(res.files) - 1} imported module(s)" if len(res.files) > 1 else ""
+        warn_note = f", {len(lint_warnings)} warning(s)" if lint_warnings else ""
+        print(f"{prefix} OK: {entry} ({res.entry_stmts} top-level statements{extra}{warn_note})")
+    return failed
+
+
+async def _run_check_with_watch(
+    entry: Path,
+    poll_interval: float = 1.0,
+    *,
+    run_lint: bool = True,
+    strict: bool = False,
+) -> int:
+    entry = _resolve_lun_path(entry).resolve()
+    result = inspect_project(entry, run_lint=run_lint)
+    _report_check_result(entry, result, strict=strict)
+    for diagnostic in _project_toolchain_diagnostics(result.files):
+        _warn(f"[{diagnostic['runtime']}] (missing_toolchain) {diagnostic['message']}")
+    tracked_files = _check_watch_paths(result)
+    last_snap = _snapshot_mtimes(tracked_files)
+    print(f"[lun:check] Watching {len(tracked_files)} file(s) (Ctrl+C to stop)...")
+
+    while True:
+        await asyncio.sleep(poll_interval)
+        current_snap = _snapshot_mtimes(tracked_files)
+        if current_snap == last_snap:
+            continue
+
+        changed = [
+            _display_rel(path, entry.parent)
+            for path, mtime in current_snap.items()
+            if last_snap.get(path) != mtime
+        ]
+        print(f"\n[lun:check] Change detected: {', '.join(changed)}")
+        result = inspect_project(entry, run_lint=run_lint)
+        _report_check_result(entry, result, strict=strict, prefix="[lun:check]")
+        for diagnostic in _project_toolchain_diagnostics(result.files):
+            _warn(f"[{diagnostic['runtime']}] (missing_toolchain) {diagnostic['message']}")
+        tracked_files = _check_watch_paths(result)
+        last_snap = _snapshot_mtimes(tracked_files)
+
+
 async def _run_with_watch(entry: Path, poll_interval: float = 1.0, *, run_lint: bool = True) -> int:
     entry = _resolve_lun_path(entry).resolve()
     poll_interval = max(0.1, float(poll_interval))
@@ -1187,6 +1259,102 @@ def _safe_list_plugins() -> tuple[list[dict[str, Any]], str | None]:
         return [], f"{type(exc).__name__}: {exc}"
 
 
+_POLYGLOT_TOOLCHAINS = ("node", "go", "dotnet", "cpp")
+
+
+def _toolchain_status(runtime: str) -> dict[str, str]:
+    candidates = {
+        "node": ("node",),
+        "go": ("go",),
+        "dotnet": ("dotnet",),
+        "cpp": ("g++", "clang++"),
+    }
+    if runtime not in candidates:
+        return {"status": "unsupported", "executable": "", "version": ""}
+
+    for executable_name in candidates[runtime]:
+        executable = shutil.which(executable_name)
+        if executable is None:
+            continue
+        version_arg = "--info" if runtime == "dotnet" else "--version"
+        try:
+            proc = subprocess.run(
+                [executable, version_arg],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            output = (proc.stdout or proc.stderr).strip()
+            first_line = output.splitlines()[0].strip() if output else ""
+            return {
+                "status": "installed",
+                "executable": executable,
+                "version": first_line,
+            }
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return {"status": "missing", "executable": "", "version": ""}
+
+
+def _all_toolchain_statuses() -> dict[str, dict[str, str]]:
+    return {runtime: _toolchain_status(runtime) for runtime in _POLYGLOT_TOOLCHAINS}
+
+
+def _detect_project_runtimes(paths: list[Path]) -> set[str]:
+    runtimes: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Call):
+            if (
+                isinstance(node.callee, Member)
+                and node.callee.name == "run"
+                and isinstance(node.callee.obj, Var)
+                and node.callee.obj.name == "polyglot"
+                and node.args
+                and isinstance(node.args[0].value, Literal)
+            ):
+                runtime = str(node.args[0].value.value).lower()
+                if runtime in _POLYGLOT_TOOLCHAINS:
+                    runtimes.add(runtime)
+            _walk(node.callee)
+            for arg in node.args:
+                _walk(arg.value)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for field_info in dataclasses.fields(node):
+                _walk(getattr(node, field_info.name))
+
+    for path in paths:
+        try:
+            stmts = Parser(tokenize(_read_source(path))).parse()
+        except Exception:
+            continue
+        _walk(stmts)
+    return runtimes
+
+
+def _project_toolchain_diagnostics(paths: list[Path]) -> list[dict[str, str]]:
+    diagnostics: list[dict[str, str]] = []
+    for runtime in sorted(_detect_project_runtimes(paths)):
+        status = _toolchain_status(runtime)
+        if status["status"] == "missing":
+            names = {
+                "node": "Node.js",
+                "go": "Go",
+                "dotnet": ".NET SDK",
+                "cpp": "C++ compiler (g++ or clang++)",
+            }
+            diagnostics.append({
+                "runtime": runtime,
+                "toolchain": names[runtime],
+                "message": f"{names[runtime]} is required by polyglot.run(), but no executable was found.",
+            })
+    return diagnostics
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     cwd_env = Path.cwd() / ".env"
     _load_dotenv_fallback(cwd_env)
@@ -1219,6 +1387,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     env_found = cwd_env.exists()
     token_set = bool(os.getenv("DISCORD_TOKEN"))
     guild_set = bool(os.getenv("DEV_GUILD_ID"))
+    toolchains = _all_toolchain_statuses()
 
     if args.json:
         payload = {
@@ -1241,6 +1410,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "discord_token_set": token_set,
                 "dev_guild_id_set": guild_set,
             },
+            "toolchains": toolchains,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -1276,6 +1446,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             accent="yellow",
         )
         _print_card(
+            "Polyglot toolchains",
+            [
+                (
+                    runtime,
+                    (
+                        f"{status['status']}: {status['version']}"
+                        if status["status"] == "installed"
+                        else status["status"]
+                    ),
+                )
+                for runtime, status in toolchains.items()
+            ],
+            accent="cyan",
+        )
+        _print_card(
             "Environment",
             [
                 (".env file", "found" if env_found else "not found"),
@@ -1308,6 +1493,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Plugins:        {len(plugins)} ({names})")
     else:
         print("  Plugins:        0 installed")
+
+    print("  Polyglot toolchains:")
+    for runtime, status in toolchains.items():
+        if status["status"] == "installed":
+            detail = f"available ({status['version']})"
+        else:
+            detail = status["status"]
+        print(f"    {runtime:<8} {detail}")
 
     print(f"  .env file:      {'found' if env_found else 'not found'}")
     print(f"  DISCORD_TOKEN:  {'set' if token_set else 'missing'}")
@@ -1421,10 +1614,31 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     entry = _resolve_lun_path(args.file)
+    if args.watch and args.json:
+        _err("--watch cannot be combined with --json.")
+        return 2
+    if args.watch and (not math.isfinite(args.interval) or args.interval < 0.1):
+        _err("--interval must be finite and at least 0.1 seconds.")
+        return 1
+    if args.watch:
+        return asyncio.run(
+            _run_check_with_watch(
+                entry,
+                poll_interval=args.interval,
+                run_lint=not args.no_lint,
+                strict=args.strict,
+            )
+        )
+
     res = inspect_project(entry, run_lint=not args.no_lint)
     lint_errors = [d for d in res.diagnostics if d.severity == "error"]
     lint_warnings = [d for d in res.diagnostics if d.severity == "warning"]
-    failed = bool(res.errors or lint_errors or (args.strict and lint_warnings))
+    toolchain_warnings = _project_toolchain_diagnostics(res.files)
+    failed = bool(
+        res.errors
+        or lint_errors
+        or (args.strict and (lint_warnings or toolchain_warnings))
+    )
 
     if args.json:
         payload = {
@@ -1434,31 +1648,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
             "entry_statements": res.entry_stmts,
             "errors": [{"file": str(p), "message": m} for p, m in res.errors],
             "diagnostics": [d.to_dict() for d in res.diagnostics],
+            "toolchain_diagnostics": toolchain_warnings,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1 if failed else 0
 
-    for path, msg in res.errors:
-        try:
-            source = _read_source(path)
-        except OSError:
-            _err(f"{path}: {msg}")
-        else:
-            _render_source_diagnostic(msg, source, str(path))
-    for d in res.diagnostics:
-        detail = f"[{d.scope}] ({d.kind}) {d.message}"
-        if d.severity == "error":
-            _err(detail)
-        else:
-            _warn(detail)
-
-    if failed:
-        return 1
-
-    extra = f" + {len(res.files) - 1} imported module(s)" if len(res.files) > 1 else ""
-    warn_note = f", {len(lint_warnings)} warning(s)" if lint_warnings else ""
-    print(f"[lun] OK: {entry} ({res.entry_stmts} top-level statements{extra}{warn_note})")
-    return 0
+    failed_check = _report_check_result(entry, res, strict=args.strict)
+    for diagnostic in toolchain_warnings:
+        _warn(f"[{diagnostic['runtime']}] (missing_toolchain) {diagnostic['message']}")
+    return int(failed_check or (args.strict and bool(toolchain_warnings)))
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -1467,8 +1665,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         _err(f"File not found: {entry}")
         return 1
     if args.watch:
-        if args.interval < 0.1:
-            _err("--interval must be at least 0.1 seconds.")
+        if not math.isfinite(args.interval) or args.interval < 0.1:
+            _err("--interval must be finite and at least 0.1 seconds.")
             return 1
         return asyncio.run(
             _run_with_watch(entry, poll_interval=args.interval, run_lint=not args.no_lint)
@@ -1636,6 +1834,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--strict", action="store_true", help="Treat warnings as errors")
     p_check.add_argument("--no-lint", action="store_true", help="Run syntax check only")
     p_check.add_argument("--json", action="store_true", help="Emit JSON check report")
+    p_check.add_argument("--watch", action="store_true", help="Re-check files when they change")
+    p_check.add_argument(
+        "--interval", type=float, default=1.0, help="Watch poll interval in seconds (>= 0.1)"
+    )
 
     p_build = sub.add_parser("build", help="Transpile/export a .lun file")
     p_build.add_argument("file", help="Path to .lun file")

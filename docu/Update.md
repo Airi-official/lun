@@ -1,5 +1,55 @@
 # Update Notes
 
+## 2026-12-19 — `2.6.0` (local release target)
+
+### Project toolchain diagnostics
+
+- Added polyglot toolchain discovery to `lun doctor`, covering Node.js, Go,
+  .NET SDK, and C++ compiler availability in text, card, and JSON output.
+- Added project-level missing-toolchain diagnostics to `lun check`.
+  `polyglot.run("node", ...)`, `polyglot.run("go", ...)`,
+  `polyglot.run("dotnet", ...)`, and `polyglot.run("cpp", ...)` usage now
+  reports a focused `missing_toolchain` warning. `--strict` returns failure,
+  and `--json` includes `toolchain_diagnostics`.
+- Added watch-mode toolchain warnings and finite interval validation for both
+  `lun check --watch` and `lun run --watch`.
+- Added regression tests for doctor JSON, project toolchain detection, strict
+  JSON checks, and watch interval validation.
+
+### Release metadata
+
+- Promoted the canonical Python and npm launcher versions to `2.6.0`.
+- No PyPI, npm, or Termux registry publication was performed.
+
+## 2026-12-19 — `2.5.1` (local release target)
+
+### Static check watch mode
+
+- Added `lun check <file> --watch` to repeat syntax, import, and static
+  diagnostics after project files change without executing the `.lun` program.
+- Added `--interval` with a finite 0.1-second minimum; `--watch --json` is
+  rejected because watch mode produces repeated human-readable reports.
+- Missing imports are watched as well, so adding a missing module can trigger
+  the next check.
+- Added focused CLI regression tests and expanded the README with the new
+  workflow. Added a Thai learning guide for beginner, intermediate, and
+  advanced Lun users, plus a project-specific README card.
+
+### Version checks and local verification
+
+- Bumped the canonical Python version and npm launcher metadata to `2.5.1`.
+  The Termux builder derives its package version from the canonical Python
+  version.
+- Verify version metadata with
+  `python -m pytest tests/test_packaging.py`; this checks the Python version,
+  npm version, and built Termux package name/metadata when `dpkg-deb` is
+  available.
+- For the next release, update `src/lun/__init__.py` and
+  `packaging/npm/package.json` together, then run the packaging test above and
+  the full test suite. Do not edit the generated Termux version separately.
+- The `2.5.1` package metadata is prepared locally. No PyPI, npm, or Termux
+  repository publication was performed.
+
 ## 2026-12-19 — `2.5.0`
 
 ### CLI experience

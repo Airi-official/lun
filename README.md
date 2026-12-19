@@ -1,6 +1,8 @@
 # lun
 
-**Lun scripting language (`v2.5.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The core runtime has no third-party runtime dependencies; optional integrations and plugins can be installed when needed.
+**Lun scripting language (`v2.6.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The core runtime has no third-party runtime dependencies; optional integrations and plugins can be installed when needed.
+
+![Lun scripting language project card](docu/assets/lun-project-card.svg)
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
@@ -19,6 +21,7 @@
 - [Quick Start](#quick-start)
 - [.env Configuration and Security](#env-configuration-and-security)
 - [Language Guide](#language-guide)
+- [Thai Learning Guide](docu/learning-guide-th.md)
 - [Built-in Globals and Methods](#built-in-globals-and-methods)
 - [Standard Library Modules](#standard-library-modules)
 - [Discord Bot and Components V2](#discord-bot-and-components-v2)
@@ -44,6 +47,8 @@
   - `store` — Key-value JSON store with atomic writes (`fsync` + `os.replace`) and automatic corrupt-file backups.
   - `sqlite` — Async SQLite wrapper with WAL mode (plus fallback), foreign keys, and `transaction()` support.
 - **Full CLI and Static Checker:** Includes `--watch` hot-reload, static linting for common errors/warnings (`const` reassignment, `return` outside functions, hardcoded tokens), an interactive REPL, a formatter, and `lun doctor`.
+- **Continuous Static Checks:** `lun check bot.lun --watch` re-checks syntax, imports, and diagnostics when files change without executing the program.
+- **Project Toolchain Diagnostics:** `lun doctor --json` reports Node.js, Go, .NET, and C++ availability; strict project checks report missing runtimes used by `polyglot.run()`.
 - **Project Plugin Manager:** `use plugin_name` can install a matching Python Lun plugin automatically, lock package hashes in `lun.lock`, and cache files per project. Use `lun plugins` to inspect plugins and `lun upgrade` to update them.
 - **Polyglot Runtime:** Call Node.js, Go, C#, and C++17 programs through `polyglot.run()` using project-local scripts and JSON stdin/stdout.
 - **Built-in Transpiler:** Compile `.lun` scripts into standalone or embeddable (`--no-standalone`) **Async Python (`.py`)**, export **AST JSON**, and format `.lun` source code.
@@ -98,7 +103,7 @@ lun --version
 
 Set `LUN_PYTHON` if Python is installed under a non-default executable path.
 The Python distribution is `lun`; the separately published npm launcher
-remains `lun-lang`. Both target version `2.5.0`.
+remains `lun-lang`. Both target version `2.6.0`.
 
 ### Termux package
 
@@ -106,7 +111,7 @@ Build a local `.deb` package on Termux or a Linux host with `dpkg-deb`:
 
 ```bash
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun_2.5.0_all.deb
+apt install ./packaging/termux/dist/lun_2.6.0_all.deb
 ```
 
 The `.deb` includes the Python runtime source and depends on Termux's `python`
@@ -503,11 +508,11 @@ Use the global `--color auto|always|never` option before or after a command.
 
 | Command | Usage & Key Flags |
 |---|---|
-| `lun -v` / `--version` | Show version (`lun v2.5.0`) |
+| `lun -v` / `--version` | Show version (`lun v2.6.0`) |
 | `lun create <kind> [directory]` | Create a project scaffold (`web\|app\|gateway\|discord\|telegram\|slack\|line\|lavalink\|node\|go\|csharp\|cpp\|automation\|blockchain`, `--force`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
-| `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
+| `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`, `--watch`, `--interval`) |
 | `lun build <file>` | Transpile/export (`--to python\|ast\|lun`, `-o PATH`, `--strict-const`, `--no-verify`, `--no-standalone`, `--plugin-dir DIR`, `--compact`, `--stats`, `--force`) |
 | `lun fmt <file>` | Format `.lun` source (`-w`/`--write`, `-o PATH`, `--check`, `--diff`, `--force`, `--no-verify`) |
 | `lun eval "<code>"` | Execute a quick inline `.lun` snippet, e.g. `lun eval "2 ** 3 ** 2"` |
@@ -594,6 +599,9 @@ The repository includes runnable examples: `lun run examples/hello_world.lun`,
 ```bash
 # Strict check (treat warnings as errors) with JSON output for CI
 lun check bot.lun --strict --json
+
+# Re-check on edits without executing the file
+lun check bot.lun --watch
 
 # Preview formatted output without overwriting the source file
 lun fmt bot.lun
@@ -724,6 +732,7 @@ lun/
 ├── LICENSE
 ├── docu/
 │   ├── Update.md
+│   ├── learning-guide-th.md
 │   ├── release-and-distribution.md
 │   └── roadmap.md
 ├── examples/

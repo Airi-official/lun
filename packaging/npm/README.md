@@ -16,4 +16,4 @@ arguments to `python -m lun`. Set `LUN_PYTHON` to an executable path to choose
 a particular Python installation.
 
 The Python runtime distribution is named `lun` on PyPI. The npm launcher is
-published separately as `lun-lang`. Both use version `2.5.0`.
+published separately as `lun-lang`. Both use version `2.6.0`.

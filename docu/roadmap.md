@@ -1,6 +1,6 @@
 # Development Roadmap
 
-This document proposes a development sequence for Lun after `2.5.0`.
+This document proposes a development sequence for Lun after `2.6.0`.
 It is a planning document, not a release commitment. New language behavior should
 not be described as available until the interpreter and transpiler implement it
 consistently and the relevant tests pass.
@@ -21,10 +21,10 @@ of large modules:
 - `plugin.py` handles plugin discovery and registration as well as attaching,
   detaching, and reloading scripts on an existing Discord bot.
 
-The repository currently has 51 pytest tests covering packaging, CLI, runtime,
+The repository currently has focused pytest coverage for packaging, CLI, runtime,
 `web`, `term`, polyglot execution, and project scaffolds. The current full Ruff
-check reports 11 findings in existing source areas; re-run Ruff after changes
-before treating that count as a live baseline.
+baseline may include existing findings outside CI-focused paths; re-run Ruff
+after changes rather than relying on a fixed historical count.
 
 ## Priorities
 
@@ -151,8 +151,10 @@ release.
 
 - Stabilize the polyglot JSON-stdio contract and add optional-runtime CI smoke
   jobs for Node.js, Go, .NET, and C++ on supported runners.
-- Add project-level language toolchain checks and clearer diagnostics for
-  missing or incompatible SDK versions.
+- Project-level polyglot toolchain discovery is available in `lun doctor`;
+  `lun check --strict --json` also reports missing runtimes used by a project
+  (implemented in `2.6.0`). Optional-runtime CI smoke jobs and explicit SDK
+  version compatibility checks remain follow-up work.
 - Add reusable automation manifests with explicit triggers, environment
   requirements, dry-run support, and safe secret handling; do not install
   background schedulers implicitly.
@@ -172,8 +174,8 @@ release.
 - Add web/app project manifests, asset builds, preview servers, PWA checks,
   and visual designer metadata. Treat generated HTML/CSS/JS as inspectable
   source rather than opaque output.
-- Add `lun check --watch` for continuous diagnostics without running the
-  program.
+- `lun check --watch` continuously re-checks syntax, imports, and static
+  diagnostics without running the program (implemented in `2.5.1`).
 - Add reusable fake Discord interactions and bot fixtures for offline script
   tests.
 - Measure synchronous store I/O costs and consider an async facade or
@@ -208,13 +210,16 @@ release.
 3. **Keyword arguments end to end (complete).** Parser/AST, interpreter binder,
    built-in and Python callable forwarding, transpiler, formatter, AST JSON,
    documentation, and focused regression tests use one compatible call contract.
-4. **Improve formatter safety (in progress).** `lun fmt --diff` is available
-   for read-only inspection. Add regression tests for comment warnings and
-   overwrite protections; plan comment-preserving formatting separately.
-5. **Extract stable internal seams.** Move AST/lexer/parser first, then stdlib
+4. **Improve formatter safety (complete).** `lun fmt --diff` is available for
+   read-only inspection, and comment-loss warnings and overwrite protections
+   are regression-tested. Plan comment-preserving formatting separately.
+5. **Project toolchain diagnostics (complete).** `lun doctor` reports Node.js,
+   Go, .NET, and C++ availability. `lun check --strict` identifies missing
+   polyglot runtimes used by a project and JSON output exposes the diagnostics.
+6. **Extract stable internal seams.** Move AST/lexer/parser first, then stdlib
    registry and transpiler responsibilities. Keep old import paths as
    compatibility facades.
-6. **Modularize integrations.** Split Discord component builders, wrappers,
+7. **Modularize integrations.** Split Discord component builders, wrappers,
    and bot lifecycle; split plugin discovery from attachment and cleanup.
    Define an npm plugin host protocol only after isolation and serialization
    requirements are specified. Gate each step on focused regression tests.

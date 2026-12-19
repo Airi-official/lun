@@ -2,13 +2,13 @@
 
 ## Canonical Version
 
-The canonical stable release version is `2.5.0`, defined once in
+The canonical stable release version is `2.6.0`, defined once in
 `src/lun/__init__.py`. Hatch reads it through `pyproject.toml`, and the CLI
 imports the same value. The Python distribution, import package, and command
 are named `lun`. The npm launcher remains `lun-lang` because the npm name
 `lun` is already registered by another publisher.
 
-`2.5.0` is valid for both PEP 440 and npm SemVer.
+`2.6.0` is valid for both PEP 440 and npm SemVer.
 
 The stable 2.x line follows Semantic Versioning: compatible `.lun`, CLI, and
 plugin API additions use minor releases; compatible fixes use patch releases;
@@ -45,7 +45,7 @@ Build a local Termux-compatible package with:
 
 ```sh
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun_2.5.0_all.deb
+apt install ./packaging/termux/dist/lun_2.6.0_all.deb
 ```
 
 The script builds a `.deb`; it does not publish an APT repository. `pkg install
@@ -54,8 +54,9 @@ and its package index to be published.
 
 ## Publication Status
 
-The GitHub source release for `v2.5.0` is published. Package registry
-publication has not been performed:
+The GitHub source release for `v2.5.0` is published. Version `2.6.0` is the
+current local release target; package registry publication has not been
+performed:
 
 - The Python wheel builds with the `lun` project name and the canonical
   version metadata.
@@ -71,9 +72,10 @@ build as a registry release.
 
 ## Release Checklist
 
-1. Update `__version__` in `src/lun/__init__.py`; keep the npm version as a
-   valid SemVer mapping.
-2. Run the tests and build the Python wheel/sdist.
+1. Update `__version__` in `src/lun/__init__.py` and the matching `version` in
+   `packaging/npm/package.json`; keep both values in sync.
+2. Run `python -m pytest tests/test_packaging.py` to verify version metadata,
+   then run the test suite and build the Python wheel/sdist.
 3. Preview the npm package with `npm pack --dry-run`.
 4. Build and inspect the Termux package with `packaging/termux/build.sh`.
 5. Publish to PyPI/npm only with an authorized account. For Termux,
