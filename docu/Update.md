@@ -1,6 +1,6 @@
 # Update Notes
 
-## 2.5.0 (Unreleased)
+## 2026-12-19 — `2.5.0`
 
 ### CLI experience
 
@@ -9,8 +9,10 @@
 - Added opt-in card dashboards for `lun doctor --card` and
   `lun plugins --card`, preserving their existing text and JSON formats.
 - Promoted Lun to stable SemVer `2.5.0` across Python, npm, Termux metadata,
-  tests, and current documentation. This version is prepared locally and is
-  not yet published.
+  tests, and current documentation.
+- Published the GitHub source release. Python wheel, npm launcher, and Termux
+  package artifacts were verified locally; they are not published to PyPI,
+  npm, or a Termux APT repository.
 
 ### Polyglot scripts and project starters
 

@@ -2,7 +2,7 @@
 
 ## Canonical Version
 
-The canonical version for the next stable release is `2.5.0`, defined once in
+The canonical stable release version is `2.5.0`, defined once in
 `src/lun/__init__.py`. Hatch reads it through `pyproject.toml`, and the CLI
 imports the same value. The Python distribution, import package, and command
 are named `lun`. The npm launcher remains `lun-lang` because the npm name
@@ -54,8 +54,8 @@ and its package index to be published.
 
 ## Publication Status
 
-The packaging configuration and local build paths are prepared, but no
-registry/repository publication has been performed:
+The GitHub source release for `v2.5.0` is published. Package registry
+publication has not been performed:
 
 - The Python wheel builds with the `lun` project name and the canonical
   version metadata.
