@@ -93,3 +93,41 @@ def test_plugins_lists_project_lock_entries(tmp_path, monkeypatch, capsys):
         "version": "1.2.3",
         "installed": False,
     } in entries
+
+
+def test_create_web_scaffold(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["create", "web", "my-web"]) == 0
+
+    assert (tmp_path / "my-web" / "server.lun").is_file()
+    assert (tmp_path / "my-web" / "public" / "index.html").is_file()
+    assert (tmp_path / "my-web" / "public" / "assets" / "styles.css").is_file()
+    assert "Created web scaffold" in capsys.readouterr().out
+
+
+def test_create_app_scaffold_includes_pwa_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["create", "app", "my-app"]) == 0
+
+    assert (tmp_path / "my-app" / "public" / "assets" / "manifest.json").is_file()
+    assert (tmp_path / "my-app" / "public" / "assets" / "sw.js").is_file()
+
+
+def test_create_gateway_scaffold(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["create", "gateway", "my-gateway"]) == 0
+
+    gateway = tmp_path / "my-gateway" / "gateway.lun"
+    assert gateway.is_file()
+    assert "service: \"lun-gateway\"" in gateway.read_text(encoding="utf-8")
+
+
+def test_create_bot_scaffolds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    for kind in ("telegram", "slack", "line", "discord", "lavalink"):
+        assert main(["create", kind, kind + "-project"]) == 0
+        assert (tmp_path / (kind + "-project") / ".env.example").is_file()

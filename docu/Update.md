@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Platform foundations
+
+- Added `lun create` scaffolds for web sites, PWA-style applications, API
+  gateways, Discord, Telegram, Slack, LINE, and Lavalink integrations.
+- Web and app scaffolds include starter HTML, CSS, JavaScript, server entry
+  points, and PWA manifest/service-worker assets where applicable.
+- Bot and integration scaffolds include `.env.example` placeholders and a
+  runnable or configurable Lun entry point.
+- Platform scaffolds are foundations rather than hosted deployments; external
+  credentials, webhook registration, and upstream services remain explicit.
+
 ### Language calls
 
 - Added keyword arguments for Lun function calls, built-in methods, Python

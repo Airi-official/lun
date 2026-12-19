@@ -149,6 +149,19 @@ release.
 
 ### Near-term
 
+- Add `lun create` platform foundations for web, app, gateway, bot, and music
+  service integrations. Extend each scaffold behind typed adapters instead of
+  adding platform-specific monolithic runtime branches.
+- Define a shared webhook and outbound-platform protocol for Discord, Telegram,
+  Slack, LINE, and future providers. Normalize messages, commands, attachments,
+  identities, and reply targets while preserving raw provider payloads.
+- Add Lavalink node/session management, track load/search APIs, player state,
+  queues, and reconnect lifecycle behind an optional plugin.
+- Add API gateway routing, authentication, CORS, rate limits, retries, circuit
+  breakers, request/response transforms, and upstream health checks.
+- Add web/app project manifests, asset builds, preview servers, PWA checks,
+  and visual designer metadata. Treat generated HTML/CSS/JS as inspectable
+  source rather than opaque output.
 - Add `lun check --watch` for continuous diagnostics without running the
   program.
 - Add reusable fake Discord interactions and bot fixtures for offline script
