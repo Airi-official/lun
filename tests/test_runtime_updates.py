@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from lun.core import Interpreter, JsonStore, LunRuntimeError
+from lun.core import Interpreter, JsonStore, LunRuntimeError, LunSyntaxError
+from lun.transpiler import to_ast_json, to_pretty_lun, to_python
 
 
 @pytest.mark.parametrize(
@@ -82,3 +83,84 @@ def test_store_write_failure_keeps_memory_and_disk_unchanged(tmp_path, monkeypat
     assert store.all() == before_data
     assert json.loads(path.read_text(encoding="utf-8")) == before_data
     assert path.read_bytes() == before_file
+
+
+def test_lun_functions_accept_out_of_order_keyword_arguments():
+    async def run():
+        interp = Interpreter()
+        await interp.run(
+            "fn build(a, b = 2, c = null) { return [a, b, c] }\n"
+            "let result = build(c=7, a=1)\n"
+            "let result2 = build(b=5, a=3)"
+        )
+        assert interp.globals.get("result") == [1, 2, 7]
+        assert interp.globals.get("result2") == [3, 5, None]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        (
+            "fn build(a, b) { return a + b }\nbuild(a=1)",
+            "missing|required",
+        ),
+        (
+            "fn build(a, b) { return a + b }\nbuild(a=1, unknown=2)",
+            "unknown keyword",
+        ),
+        (
+            "fn build(a, b) { return a + b }\nbuild(a=1, a=2)",
+            "Duplicate keyword",
+        ),
+        (
+            "fn build(a, b) { return a + b }\nbuild(a=1, 2)",
+            "Positional argument",
+        ),
+    ],
+)
+def test_keyword_argument_errors_are_reported(source, error):
+    async def run():
+        await Interpreter().run(source)
+
+    with pytest.raises((LunRuntimeError, LunSyntaxError), match=error):
+        asyncio.run(run())
+
+
+def test_builtin_methods_accept_keyword_arguments():
+    async def run():
+        interp = Interpreter()
+        await interp.run(
+            'let parts = ["a", "b"].join(separator="-")\n'
+            'let value = {"a": 1}.get(key="a", default=9)\n'
+            'let fallback = {"a": 1}.get(key="missing", default=9)\n'
+            'let sliced = "abcdef".slice(start=1, end=4)'
+        )
+        assert interp.globals.get("parts") == "a-b"
+        assert interp.globals.get("value") == 1
+        assert interp.globals.get("fallback") == 9
+        assert interp.globals.get("sliced") == "bcd"
+
+    asyncio.run(run())
+
+
+def test_keyword_calls_transpile_and_format_consistently():
+    source = "fn build(a, b=2) { return [a, b] }\nlet result = build(b=5, a=3)\n"
+
+    generated = to_python(source)
+    compile(generated, "keyword_calls.py", "exec")
+    assert "_lun_call(build, b=5, a=3)" in generated
+
+    namespace = {}
+    exec(to_python(source, standalone=False), namespace)
+    asyncio.run(namespace["main"]())
+
+    ast = json.loads(to_ast_json(source))
+    call = ast[1]["expr"]
+    assert call["_type"] == "Call"
+    assert call["args"][0]["name"] == "b"
+    assert call["args"][1]["name"] == "a"
+
+    formatted = to_pretty_lun(source)
+    assert "build(b = 5, a = 3)" in formatted

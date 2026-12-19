@@ -405,9 +405,14 @@ class Binary:
     right: Any
 
 @dataclass
+class CallArg:
+    name: str | None
+    value: Any
+
+@dataclass
 class Call:
     callee: Any
-    args: list[Any]
+    args: list[CallArg]
 
 @dataclass
 class Param:
@@ -576,15 +581,58 @@ class Parser:
         default_expr = self.expr() if self.match("=") else None
         return Param(tok.value, default_expr)
 
-    def _arg_list(self) -> list[Any]:
+    def _arg_list(self, *, named: bool = True) -> list[Any]:
         self.expect("(")
-        args: list[Any] = []
+        if not named:
+            args: list[Any] = []
+            if self.peek().kind != ")":
+                args.append(self.expr())
+                while self.match(","):
+                    if self.peek().kind == ")":
+                        break
+                    args.append(self.expr())
+            self.expect(")")
+            return args
+
+        args: list[CallArg] = []
+        saw_keyword = False
+        seen_names: set[str] = set()
         if self.peek().kind != ")":
-            args.append(self.expr())
+            if self.peek().kind == "IDENT" and self.peek(1).kind == "=":
+                name_tok = self.advance()
+                self.expect("=")
+                if name_tok.value in seen_names:
+                    raise LunSyntaxError(
+                        f"[line {name_tok.line}:{name_tok.col}] Duplicate keyword argument: {name_tok.value!r}"
+                    )
+                seen_names.add(name_tok.value)
+                saw_keyword = True
+                args.append(CallArg(name_tok.value, self.expr()))
+            else:
+                if saw_keyword:
+                    raise LunSyntaxError(
+                        f"[line {self.peek().line}:{self.peek().col}] Positional argument cannot follow keyword argument"
+                    )
+                args.append(CallArg(None, self.expr()))
             while self.match(","):
                 if self.peek().kind == ")":
                     break
-                args.append(self.expr())
+                if self.peek().kind == "IDENT" and self.peek(1).kind == "=":
+                    name_tok = self.advance()
+                    self.expect("=")
+                    if name_tok.value in seen_names:
+                        raise LunSyntaxError(
+                            f"[line {name_tok.line}:{name_tok.col}] Duplicate keyword argument: {name_tok.value!r}"
+                        )
+                    seen_names.add(name_tok.value)
+                    saw_keyword = True
+                    args.append(CallArg(name_tok.value, self.expr()))
+                else:
+                    if saw_keyword:
+                        raise LunSyntaxError(
+                            f"[line {self.peek().line}:{self.peek().col}] Positional argument cannot follow keyword argument"
+                        )
+                    args.append(CallArg(None, self.expr()))
         self.expect(")")
         return args
 
@@ -612,7 +660,7 @@ class Parser:
                         break
                 idx += 1
             if idx < len(self.tokens) and self.tokens[idx].kind == "(":
-                spec_args = self._arg_list()
+                spec_args = self._arg_list(named=False)
                 handler_params = self.params()
             else:
                 handler_params = self.params()
@@ -923,6 +971,54 @@ def _to_int_arg(method: str, value: Any) -> int:
         raise LunRuntimeError(f"Method {method!r} expected an integer argument: {exc}", "TypeError") from exc
 
 
+def _bind_named_args(
+    callable_name: str,
+    args: list[Any],
+    kwargs: dict[str, Any],
+    param_names: tuple[str, ...],
+    required_count: int = 0,
+) -> list[Any]:
+    if len(args) > len(param_names):
+        raise LunRuntimeError(
+            f"{callable_name!r} accepts at most {len(param_names)} positional argument(s), "
+            f"got {len(args)}.",
+            "ArgumentError",
+        )
+
+    bound: dict[str, Any] = {}
+    for idx, value in enumerate(args):
+        bound[param_names[idx]] = value
+
+    highest = len(args) - 1
+    for name, value in kwargs.items():
+        if name not in param_names:
+            raise LunRuntimeError(
+                f"{callable_name!r} got an unknown keyword argument {name!r}.",
+                "ArgumentError",
+            )
+        if name in bound:
+            raise LunRuntimeError(
+                f"{callable_name!r} got multiple values for argument {name!r}.",
+                "ArgumentError",
+            )
+        bound[name] = value
+        highest = max(highest, param_names.index(name))
+
+    for name in param_names[:required_count]:
+        if name not in bound:
+            raise LunRuntimeError(
+                f"{callable_name!r} is missing required keyword argument {name!r}.",
+                "ArgumentError",
+            )
+
+    if highest < 0:
+        return []
+    result: list[Any] = []
+    for name in param_names[: highest + 1]:
+        result.append(bound[name] if name in bound else None)
+    return result
+
+
 class Env:
     def __init__(self, parent: Env | None = None) -> None:
         self.parent = parent
@@ -975,17 +1071,42 @@ class LunFunction:
         self.closure = closure
         self.name = name
 
-    async def call(self, interp: Interpreter, args: list[Any]) -> Any:
+    async def call(
+        self,
+        interp: Interpreter,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        param_names = tuple(param.name for param in self.params)
+
         if len(args) > len(self.params):
             raise LunRuntimeError(
                 f"Function {self.name!r} expected at most {len(self.params)} argument(s), "
                 f"got {len(args)}.",
                 "TypeError",
             )
+
+        bound: dict[str, Any] = {}
+        for idx, value in enumerate(args):
+            bound[param_names[idx]] = value
+        for name, value in kwargs.items():
+            if name not in param_names:
+                raise LunRuntimeError(
+                    f"Function {self.name!r} got an unknown keyword argument {name!r}.",
+                    "ArgumentError",
+                )
+            if name in bound:
+                raise LunRuntimeError(
+                    f"Function {self.name!r} got multiple values for argument {name!r}.",
+                    "ArgumentError",
+                )
+            bound[name] = value
+
         local = Env(self.closure)
-        for idx, param in enumerate(self.params):
-            if idx < len(args):
-                local.define(param.name, args[idx])
+        for param in self.params:
+            if param.name in bound:
+                local.define(param.name, bound[param.name])
             elif param.default is not None:
                 local.define(param.name, await interp.eval_expr(param.default, local))
             else:
@@ -2169,12 +2290,22 @@ class Interpreter:
         from .plugin import load_plugins_into
         load_plugins_into(self)
 
-    async def invoke(self, callee: Any, args: list[Any]) -> Any:
+    async def invoke(
+        self,
+        callee: Any,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
         if isinstance(callee, LunFunction):
-            return await callee.call(self, args)
+            return await callee.call(self, args, kwargs)
         if not callable(callee):
             raise LunRuntimeError(f"Value of type {type(callee).__name__!r} is not callable.", "TypeError")
-        res = callee(*args)
+        try:
+            bound = inspect.signature(callee).bind(*args, **kwargs)
+        except (TypeError, ValueError) as exc:
+            raise LunRuntimeError(f"Invalid arguments: {exc}", "ArgumentError") from exc
+        res = callee(*bound.args, **bound.kwargs)
         return await res if inspect.isawaitable(res) else res
 
     async def use_module(self, name: str) -> dict[str, Any]:
@@ -2466,7 +2597,72 @@ class Interpreter:
             raise LunRuntimeError(f"Invalid operands for {op!r}: {exc}", "TypeError") from exc
         raise LunRuntimeError(f"Unknown operator: {op}")
 
-    async def _eval_builtin_method(self, obj: Any, method: str, args: list[Any]) -> Any:
+    async def _eval_builtin_method(
+        self,
+        obj: Any,
+        method: str,
+        args: list[Any],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        contracts: dict[tuple[type, str], tuple[tuple[str, ...], int]] = {}
+        if isinstance(obj, list):
+            contracts.update({
+                (list, "push"): (("item",), 1),
+                (list, "append"): (("item",), 1),
+                (list, "unshift"): (("item",), 1),
+                (list, "pop"): (("index",), 0),
+                (list, "join"): (("separator",), 0),
+                (list, "includes"): (("item",), 1),
+                (list, "index_of"): (("item",), 1),
+                (list, "sort"): (("descending",), 0),
+                (list, "slice"): (("start", "end"), 0),
+                (list, "map"): (("callback",), 1),
+                (list, "filter"): (("callback",), 1),
+                (list, "for_each"): (("callback",), 1),
+                (list, "find"): (("callback",), 1),
+                (list, "some"): (("callback",), 1),
+                (list, "any"): (("callback",), 1),
+                (list, "every"): (("callback",), 1),
+                (list, "all"): (("callback",), 1),
+                (list, "count"): (("target",), 1),
+                (list, "reduce"): (("callback", "initial"), 1),
+            })
+        elif isinstance(obj, str):
+            contracts.update({
+                (str, "split"): (("separator", "maxsplit"), 0),
+                (str, "replace"): (("old", "new", "count"), 2),
+                (str, "replace_all"): (("old", "new", "count"), 2),
+                (str, "starts_with"): (("text",), 1),
+                (str, "ends_with"): (("text",), 1),
+                (str, "includes"): (("text",), 1),
+                (str, "index_of"): (("text",), 1),
+                (str, "repeat"): (("count",), 1),
+                (str, "pad_start"): (("length", "fill"), 1),
+                (str, "pad_end"): (("length", "fill"), 1),
+                (str, "slice"): (("start", "end"), 0),
+            })
+        elif isinstance(obj, dict):
+            contracts.update({
+                (dict, "has"): (("key",), 1),
+                (dict, "get"): (("key", "default"), 1),
+                (dict, "set"): (("key", "value"), 2),
+                (dict, "remove"): (("key", "default"), 1),
+                (dict, "pop"): (("key", "default"), 1),
+                (dict, "merge"): (("other",), 0),
+                (dict, "update"): (("other",), 1),
+            })
+
+        contract = contracts.get((type(obj), method))
+        if kwargs:
+            if contract is None:
+                unknown = next(iter(kwargs))
+                raise LunRuntimeError(
+                    f"Method {method!r} got an unknown keyword argument {unknown!r}.",
+                    "ArgumentError",
+                )
+            param_names, required_count = contract
+            args = _bind_named_args(method, args, kwargs, param_names, required_count)
         if isinstance(obj, list):
             if method in ("push", "append"):
                 _require_args(method, args, 1)
@@ -2754,15 +2950,32 @@ class Interpreter:
                 obj = await self.eval_expr(node.callee.obj, env)
                 if obj is None:
                     raise LunRuntimeError(f"Cannot call method {node.callee.name!r} on null.", "TypeError")
-                args = [await self.eval_expr(a, env) for a in node.args]
+                args: list[Any] = []
+                kwargs: dict[str, Any] = {}
+                for arg in node.args:
+                    value = await self.eval_expr(arg.value, env)
+                    if arg.name is None:
+                        if kwargs:
+                            raise LunRuntimeError(
+                                "Positional argument cannot follow keyword argument.",
+                                "ArgumentError",
+                            )
+                        args.append(value)
+                    else:
+                        if arg.name in kwargs:
+                            raise LunRuntimeError(
+                                f"Duplicate keyword argument {arg.name!r}.",
+                                "ArgumentError",
+                            )
+                        kwargs[arg.name] = value
                 if isinstance(obj, (list, str)):
-                    return await self._eval_builtin_method(obj, node.callee.name, args)
+                    return await self._eval_builtin_method(obj, node.callee.name, args, kwargs)
                 if isinstance(obj, dict):
                     if node.callee.name in obj and (
                         callable(obj[node.callee.name]) or isinstance(obj[node.callee.name], LunFunction)
                     ):
-                        return await self.invoke(obj[node.callee.name], args)
-                    return await self._eval_builtin_method(obj, node.callee.name, args)
+                        return await self.invoke(obj[node.callee.name], args, kwargs)
+                    return await self._eval_builtin_method(obj, node.callee.name, args, kwargs)
                 try:
                     attr = getattr(obj, node.callee.name)
                 except AttributeError as exc:
@@ -2770,8 +2983,25 @@ class Interpreter:
                         f"Object of type {type(obj).__name__!r} has no method {node.callee.name!r}.",
                         "AttributeError",
                     ) from exc
-                return await self.invoke(attr, args)
+                return await self.invoke(attr, args, kwargs)
             callee = await self.eval_expr(node.callee, env)
-            args = [await self.eval_expr(a, env) for a in node.args]
-            return await self.invoke(callee, args)
+            args = []
+            kwargs = {}
+            for arg in node.args:
+                value = await self.eval_expr(arg.value, env)
+                if arg.name is None:
+                    if kwargs:
+                        raise LunRuntimeError(
+                            "Positional argument cannot follow keyword argument.",
+                            "ArgumentError",
+                        )
+                    args.append(value)
+                else:
+                    if arg.name in kwargs:
+                        raise LunRuntimeError(
+                            f"Duplicate keyword argument {arg.name!r}.",
+                            "ArgumentError",
+                        )
+                    kwargs[arg.name] = value
+            return await self.invoke(callee, args, kwargs)
         raise LunRuntimeError(f"Unknown AST node: {node!r}")

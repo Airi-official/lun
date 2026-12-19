@@ -84,12 +84,13 @@ build as a registry release.
 ## Language Feature Status
 
 Function calls reject missing required and excess positional arguments.
-Keyword arguments are not implemented yet. The proposed syntax is
-`call(value, guild=server)`. The parser should retain keyword pairs on each
-`Call` node; the interpreter should bind them by parameter name and forward
-them to Python callables; the transpiler should emit and forward `**kwargs`.
-Preserve left-to-right argument evaluation, reject duplicate names, and test
-both `lun run` and generated Python before documenting the feature as available.
+Keyword arguments use `call(value, guild=server)`. The parser retains ordered
+`CallArg` nodes, the interpreter binds names by parameter contract, and the
+transpiler emits the same keyword arguments to generated Python. Arguments are
+evaluated left to right; duplicate names, unknown names, missing required
+parameters, and positional arguments after keyword arguments are rejected.
+Tests cover Lun functions, built-in methods, AST JSON, formatting, and
+interpreter/transpiler parity.
 
 ```lun
 fn sync_for_guild(client, server) {

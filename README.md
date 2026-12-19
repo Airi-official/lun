@@ -272,6 +272,7 @@ fn greet(name, title = "Hello, ") {
     return `${title}${name}`
 }
 print(greet("Luna"))
+print(greet(title = "Welcome, ", name = "Luna"))
 
 // Anonymous functions & higher-order methods
 let nums = [1, 2, 3, 4, 5]

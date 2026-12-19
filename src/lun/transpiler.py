@@ -14,6 +14,7 @@ from .core import (
     Binary,
     Break,
     Call,
+    CallArg,
     CompoundAssign,
     Continue,
     DictLiteral,
@@ -144,7 +145,8 @@ def _walk_expr_children(node: Any) -> Iterable[Any]:
         yield node.right
     elif isinstance(node, Call):
         yield node.callee
-        yield from node.args
+        for arg in node.args:
+            yield arg.value
 
 
 def _collect_all_idents(stmts: list[Any]) -> set[str]:
@@ -309,8 +311,9 @@ def analyze_ast(stmts: list[Any], *, source_name: str = "<input>") -> list[Diagn
             return
 
         if isinstance(node, Call) and isinstance(node.callee, Member) and node.callee.name == "start":
-            if node.args and isinstance(node.args[0], Literal) and isinstance(node.args[0].value, str):
-                token_str = node.args[0].value.strip()
+            first = node.args[0].value if node.args else None
+            if isinstance(first, Literal) and isinstance(first.value, str):
+                token_str = first.value.strip()
                 if token_str and (_TOKEN_LIKE_RE.match(token_str) or len(token_str) >= 50):
                     diags.append(
                         Diagnostic(
@@ -616,6 +619,8 @@ class PythonTranspiler:
         return '"".join([' + ", ".join(join_parts) + "])"
 
     def _expr(self, node: Any) -> str:
+        if isinstance(node, CallArg):
+            return self._expr(node.value)
         if isinstance(node, Literal):
             return repr(node.value)
         if isinstance(node, Var):
@@ -664,11 +669,25 @@ class PythonTranspiler:
         if isinstance(node, Call):
             if isinstance(node.callee, Member):
                 obj = self._expr(node.callee.obj)
-                args = ", ".join(self._expr(a) for a in node.args)
-                return f"(await _lun_call_method({obj}, {node.callee.name!r}{', ' + args if args else ''}))"
+                args = ", ".join(
+                    f"{_py_ident(arg.name)}={self._expr(arg.value)}"
+                    if arg.name is not None
+                    else self._expr(arg.value)
+                    for arg in node.args
+                )
+                if args:
+                    return f"(await _lun_call_method({obj}, {node.callee.name!r}, {args}))"
+                return f"(await _lun_call_method({obj}, {node.callee.name!r}))"
             callee = self._expr(node.callee)
-            args = ", ".join(self._expr(a) for a in node.args)
-            return f"(await _lun_call({callee}{', ' + args if args else ''}))"
+            args = ", ".join(
+                f"{_py_ident(arg.name)}={self._expr(arg.value)}"
+                if arg.name is not None
+                else self._expr(arg.value)
+                for arg in node.args
+            )
+            if args:
+                return f"(await _lun_call({callee}, {args}))"
+            return f"(await _lun_call({callee}))"
         raise TranspileError(f"Unsupported expression node: {node!r}")
 
     def _indent_lines(self, text: str, indent: int) -> list[str]:
@@ -834,7 +853,7 @@ class PythonTranspiler:
             "import keyword as _lun_kw",
             "from pathlib import Path",
             "from types import SimpleNamespace",
-            "from lun.core import Interpreter, LunRuntimeError, lun_to_str",
+            "from lun.core import Interpreter, LunFunction, LunRuntimeError, lun_to_str",
         ]
         if self.plugin_dirs:
             header.append("from lun.plugin import load_plugins_into as _lun_load_plugins")
@@ -965,22 +984,28 @@ class PythonTranspiler:
             "def _lun_compound_item(obj, key, op, rhs):",
             "    _lun_set_item(obj, key, _lun_binop(op, _lun_index(obj, key), rhs))",
             "",
-            "async def _lun_call(fn, *args):",
+            "async def _lun_call(fn, *args, **kwargs):",
+            "    if isinstance(fn, LunFunction):",
+            "        return await fn.call(_interp, _b_list(args), kwargs)",
             "    if not _b_callable(fn):",
             "        raise LunRuntimeError(f'Cannot call non-callable value of type {_b_type(fn).__name__}', 'TypeError')",
-            "    res = fn(*args)",
+            "    try:",
+            "        bound = inspect.signature(fn).bind(*args, **kwargs)",
+            "    except (TypeError, ValueError) as exc:",
+            "        raise LunRuntimeError(f'Invalid arguments: {exc}', 'ArgumentError') from exc",
+            "    res = fn(*bound.args, **bound.kwargs)",
             "    return await res if inspect.isawaitable(res) else res",
             "",
-            "async def _lun_call_method(obj, name, *args):",
+            "async def _lun_call_method(obj, name, *args, **kwargs):",
             "    if obj is None:",
             "        raise LunRuntimeError(f\"Cannot call method '{name}' on null\", 'TypeError')",
             "    if _b_isinstance(obj, (_b_list, _b_str)):",
-            "        return await _interp._eval_builtin_method(obj, name, _b_list(args))",
+            "        return await _interp._eval_builtin_method(obj, name, _b_list(args), kwargs)",
             "    if _b_isinstance(obj, _b_dict):",
-            "        if name in obj and _b_callable(obj[name]):",
-            "            return await _lun_call(obj[name], *args)",
-            "        return await _interp._eval_builtin_method(obj, name, _b_list(args))",
-            "    return await _lun_call(_b_getattr(obj, name), *args)",
+            "        if name in obj and (_b_callable(obj[name]) or isinstance(obj[name], LunFunction)):",
+            "            return await _lun_call(obj[name], *args, **kwargs)",
+            "        return await _interp._eval_builtin_method(obj, name, _b_list(args), kwargs)",
+            "    return await _lun_call(_b_getattr(obj, name), *args, **kwargs)",
             "",
             "async def main(attached_bot=None):",
             "    if attached_bot is not None:",
@@ -1137,6 +1162,8 @@ class LunFormatter:
         return "{\n" + ",\n".join(pairs) + f"\n{pad_outer}}}"
 
     def _expr(self, node: Any, indent: int = 0) -> str:
+        if isinstance(node, CallArg):
+            return self._expr(node.value, indent)
         if isinstance(node, Literal):
             if node.value is None:
                 return "null"
@@ -1192,7 +1219,12 @@ class LunFormatter:
             return f"{left} {node.op} {right}"
         if isinstance(node, Call):
             callee = self._wrap_atom(node.callee, indent)
-            args = ", ".join(self._expr(a, indent) for a in node.args)
+            args = ", ".join(
+                f"{arg.name} = {self._expr(arg.value, indent)}"
+                if arg.name is not None
+                else self._expr(arg.value, indent)
+                for arg in node.args
+            )
             return f"{callee}({args})"
         if isinstance(node, FnExpr):
             params = self._params(node.params, indent)
