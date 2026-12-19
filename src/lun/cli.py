@@ -488,7 +488,7 @@ def _collect_local_uses(stmts: list[Any]) -> list[str]:
         elif isinstance(node, Call):
             _walk_expr(node.callee)
             for arg in node.args:
-                _walk_expr(arg)
+                _walk_expr(arg.value)
 
     def _walk_stmts(nodes: list[Any]) -> None:
         for node in nodes:

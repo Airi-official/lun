@@ -30,10 +30,9 @@ count as a live baseline.
 
 ### Correctness and compatibility
 
-**Keyword arguments** are still a design proposal. Supporting
-`call(value, guild=server)` requires coordinated changes to parsing, AST
-representation, argument binding, transpilation, and formatting. A call node
-could retain ordered arguments with an optional name:
+**Keyword arguments** are implemented for Lun calls, built-in methods, Python
+callables, plugins, and Discord wrappers through the shared call path.
+`call(value, guild=server)` retains ordered call arguments with an optional name:
 
 ```python
 @dataclass
@@ -47,12 +46,10 @@ class Call:
     args: list[CallArg]
 ```
 
-Define the rules before implementation: evaluate arguments left to right;
-reject duplicate names, unknown names, missing required parameters, and a
-positional argument after a keyword argument. Apply the same rules to Lun
-functions, Python callables, plugins, and Discord wrappers. Built-in methods
-should expose an explicit supported-parameter contract rather than relying on
-Python introspection to accidentally define language behavior. Also tighten
+Argument evaluation is left to right. The parser and binder reject duplicate
+names, unknown names, missing required parameters, and positional arguments
+after a keyword argument. Built-in methods use explicit supported-parameter
+contracts. Also tighten
 current function-call handling: `LunFunction.call()` currently fills missing
 required parameters with `null` and ignores extra positional arguments.
 
@@ -185,10 +182,9 @@ release.
    positional arity is rejected, default handling is preserved, store write
    failures leave memory and disk consistent, and `math.floor_div` is
    available.
-3. **Implement keyword arguments end to end.** Update parser, AST, binder,
-   method/plugin/Discord calls, transpiler, formatter, and AST JSON in one
-   feature branch. Test both interpreted and generated execution before
-   documenting the syntax as supported.
+3. **Keyword arguments end to end (complete).** Parser/AST, interpreter binder,
+   built-in and Python callable forwarding, transpiler, formatter, AST JSON,
+   documentation, and focused regression tests use one compatible call contract.
 4. **Improve formatter safety (in progress).** `lun fmt --diff` is available
    for read-only inspection. Add regression tests for comment warnings and
    overwrite protections; plan comment-preserving formatting separately.

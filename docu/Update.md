@@ -1,5 +1,18 @@
 # Update Notes
 
+## Unreleased
+
+### Language calls
+
+- Added keyword arguments for Lun function calls, built-in methods, Python
+  callables, plugins, and Discord wrappers.
+- Added parser and runtime validation for duplicate names, unknown names,
+  missing required parameters, and positional arguments after keyword
+  arguments.
+- Updated transpilation, formatting, and AST JSON to preserve named call
+  arguments.
+- Added interpreter/transpiler parity and built-in method regression tests.
+
 ## 2026-12-18 — `2.4.0`
 
 ### Stable packaging and CLI
