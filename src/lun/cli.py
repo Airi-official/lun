@@ -8,10 +8,12 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,8 @@ from .core import (
     Use,
     While,
     _load_dotenv_fallback,
+    _reset_color_mode,
+    _set_color_mode,
     _term_style,
     lun_to_str,
     tokenize,
@@ -603,6 +607,48 @@ def _banner(title: str, subtitle: str = "") -> None:
     print(_term_style(f"╭─ {title} ─╮", "indigo", True))
     if subtitle:
         print(_term_style(f"│ {subtitle}", "sky"))
+
+
+def _print_card(title: str, rows: list[tuple[str, Any]], *, accent: str = "indigo") -> None:
+    terminal_width = shutil.get_terminal_size((80, 24)).columns
+    content_width = max(24, min(76, terminal_width - 4))
+    label_width = min(
+        max((len(label) for label, _ in rows), default=8),
+        max(8, content_width // 3),
+    )
+    value_width = max(8, content_width - label_width - 3)
+    border = _term_style("─", accent, True)
+
+    print(_term_style("╭", accent, True) + border * (content_width + 2) + _term_style("╮", accent, True))
+    heading = f" {title}"[:content_width + 2]
+    print(
+        _term_style("│", accent, True)
+        + _term_style(heading.ljust(content_width + 2), accent, True)
+        + _term_style("│", accent, True)
+    )
+    print(_term_style("├", accent, True) + border * (content_width + 2) + _term_style("┤", accent, True))
+
+    for label, raw_value in rows:
+        value = str(raw_value)
+        lines = textwrap.wrap(value, width=value_width, break_long_words=True) or [""]
+        display_label = label[:label_width]
+        prefix = f"{display_label:<{label_width}} : "
+        for index, line in enumerate(lines):
+            if index == 0:
+                row = _term_style(f"{display_label:<{label_width}}", "cyan", True) + " : " + line
+                visible_width = len(prefix + line)
+            else:
+                row = " " * len(prefix) + line
+                visible_width = len(row)
+            row += " " * max(0, content_width - visible_width)
+            print(
+                _term_style("│", accent, True)
+                + " "
+                + row
+                + " "
+                + _term_style("│", accent, True)
+            )
+    print(_term_style("╰", accent, True) + border * (content_width + 2) + _term_style("╯", accent, True))
 
 
 def _render_source_diagnostic(message: str, source: str, filename: str) -> None:
@@ -1199,6 +1245,47 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    if args.card:
+        _print_card(
+            f"Lun v{LUN_VERSION} • Runtime",
+            [
+                ("Python", f"{sys.version.split()[0]} ({sys.executable})"),
+                ("SQLite", sqlite3.sqlite_version),
+                ("Package", root),
+            ],
+        )
+        _print_card(
+            "Core files",
+            [(filename, "available" if exists else "missing") for filename, exists in files_status.items()],
+            accent="sky",
+        )
+        integration_rows: list[tuple[str, Any]] = [
+            ("discord.py", discord_status),
+            ("python-dotenv", dotenv_status),
+            ("aiohttp", aiohttp_status),
+        ]
+        if discord_status != "missing":
+            integration_rows.append(("LayoutView V2", layout_v2))
+        _print_card("Integrations", integration_rows, accent="cyan")
+        _print_card(
+            "Plugins",
+            [
+                ("Status", f"error: {plugin_err}" if plugin_err else f"{len(plugins)} installed"),
+                ("Names", ", ".join(str(plugin.get("name", "?")) for plugin in plugins) or "none"),
+            ],
+            accent="yellow",
+        )
+        _print_card(
+            "Environment",
+            [
+                (".env file", "found" if env_found else "not found"),
+                ("DISCORD_TOKEN", "set" if token_set else "missing"),
+                ("DEV_GUILD_ID", "set" if guild_set else "not set (global sync)"),
+            ],
+            accent="green",
+        )
+        return 0
+
     _banner(f"lun v{LUN_VERSION} Doctor", "standard library core • environment report")
     print(f"  Python:         {sys.version.split()[0]} ({sys.executable})")
     print(f"  SQLite:         {sqlite3.sqlite_version}")
@@ -1235,6 +1322,23 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
         return 1
     if args.json:
         print(json.dumps(plugins, ensure_ascii=False, indent=2))
+        return 0
+    if args.card:
+        if not plugins:
+            _print_card("Plugins", [("Status", "No external plugins installed.")], accent="yellow")
+            return 0
+        for item in plugins:
+            name = str(item.get("name", "?"))
+            version = str(item.get("version", ""))
+            _print_card(
+                f"{name}{' v' + version if version else ''}",
+                [
+                    ("Kind", item.get("kind", "unknown")),
+                    ("Source", item.get("source", "unknown")),
+                    ("Status", "missing locally" if item.get("installed") is False else "available"),
+                ],
+                accent="cyan",
+            )
         return 0
     if not plugins:
         print("[lun] No external plugins installed.")
@@ -1501,6 +1605,12 @@ def build_parser() -> argparse.ArgumentParser:
         description=f"lun v{LUN_VERSION} CLI — run, check, format, and build .lun scripts",
     )
     parser.add_argument("-v", "--version", action="version", version=f"lun v{LUN_VERSION}")
+    parser.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="Color output policy (default: auto; respects NO_COLOR)",
+    )
 
     sub = parser.add_subparsers(dest="command")
 
@@ -1554,15 +1664,27 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("repl", help="Launch interactive lun REPL")
 
     p_doctor = sub.add_parser("doctor", help="Inspect Python, packages, plugins, and environment setup")
-    p_doctor.add_argument("--json", action="store_true", help="Emit JSON report")
+    doctor_format = p_doctor.add_mutually_exclusive_group()
+    doctor_format.add_argument("--json", action="store_true", help="Emit JSON report")
+    doctor_format.add_argument("--card", action="store_true", help="Display a color-aware terminal dashboard")
 
     p_plugins = sub.add_parser("plugins", help="List installed and project-locked plugins")
-    p_plugins.add_argument("--json", action="store_true", help="Emit JSON list")
+    plugins_format = p_plugins.add_mutually_exclusive_group()
+    plugins_format.add_argument("--json", action="store_true", help="Emit JSON list")
+    plugins_format.add_argument("--card", action="store_true", help="Display each plugin in a terminal card")
 
     p_upgrade = sub.add_parser("upgrade", help="Upgrade Lun and project-locked plugins")
     upgrade_target = p_upgrade.add_mutually_exclusive_group()
     upgrade_target.add_argument("--self-only", action="store_true", help="Upgrade only the Lun runtime")
     upgrade_target.add_argument("--plugins-only", action="store_true", help="Upgrade only locked plugins")
+
+    for subparser in sub.choices.values():
+        subparser.add_argument(
+            "--color",
+            choices=("auto", "always", "never"),
+            default=argparse.SUPPRESS,
+            help="Color output policy (default: auto; respects NO_COLOR)",
+        )
 
     return parser
 
@@ -1589,33 +1711,37 @@ def main(argv: list[str] | None = None) -> int:
         "upgrade": _cmd_upgrade,
     }
 
+    color_token = _set_color_mode(args.color)
     try:
-        return handlers[args.command](args)
-    except KeyboardInterrupt:
-        print("\n[lun] Stopped.", file=sys.stderr)
-        return 0
-    except (LunSyntaxError, LunRuntimeError, TranspileError) as exc:
-        source = ""
-        filename = getattr(args, "file", None)
-        if filename:
-            path = _resolve_lun_path(filename)
-            if path.is_file():
-                try:
-                    source = _read_source(path)
-                    filename = str(path)
-                except OSError:
-                    source = ""
-        elif hasattr(args, "code"):
-            source = args.code
-            filename = "<eval>"
-        if source:
-            _render_source_diagnostic(f"{type(exc).__name__}: {exc}", source, str(filename))
-        else:
+        try:
+            return handlers[args.command](args)
+        except KeyboardInterrupt:
+            print("\n[lun] Stopped.", file=sys.stderr)
+            return 0
+        except (LunSyntaxError, LunRuntimeError, TranspileError) as exc:
+            source = ""
+            filename = getattr(args, "file", None)
+            if filename:
+                path = _resolve_lun_path(filename)
+                if path.is_file():
+                    try:
+                        source = _read_source(path)
+                        filename = str(path)
+                    except OSError:
+                        source = ""
+            elif hasattr(args, "code"):
+                source = args.code
+                filename = "<eval>"
+            if source:
+                _render_source_diagnostic(f"{type(exc).__name__}: {exc}", source, str(filename))
+            else:
+                _err(f"{type(exc).__name__}: {exc}")
+            return 1
+        except Exception as exc:
             _err(f"{type(exc).__name__}: {exc}")
-        return 1
-    except Exception as exc:
-        _err(f"{type(exc).__name__}: {exc}")
-        return 1
+            return 1
+    finally:
+        _reset_color_mode(color_token)
 
 
 if __name__ == "__main__":

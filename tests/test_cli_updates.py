@@ -155,6 +155,74 @@ def test_script_template_includes_hello_world(tmp_path, monkeypatch):
     assert 'print("Hello, World!")' in source
 
 
+def test_doctor_card_view_preserves_plain_output_by_default(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_pkg_status", lambda _distribution, _module: "missing")
+    monkeypatch.setattr(cli, "_safe_list_plugins", lambda: ([], None))
+
+    assert main(["doctor", "--card"]) == 0
+
+    output = capsys.readouterr().out
+    assert "Runtime" in output
+    assert "Core files" in output
+    assert "Environment" in output
+    assert "\x1b[" not in output
+
+
+def test_color_always_enables_ansi_for_card_view(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_pkg_status", lambda _distribution, _module: "missing")
+    monkeypatch.setattr(cli, "_safe_list_plugins", lambda: ([], None))
+
+    assert main(["doctor", "--card", "--color", "always"]) == 0
+
+    assert "\x1b[" in capsys.readouterr().out
+
+
+def test_color_never_overrides_force_color(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setattr(cli, "_pkg_status", lambda _distribution, _module: "missing")
+    monkeypatch.setattr(cli, "_safe_list_plugins", lambda: ([], None))
+
+    assert main(["doctor", "--card", "--color", "never"]) == 0
+
+    assert "\x1b[" not in capsys.readouterr().out
+
+
+def test_json_output_stays_plain_with_forced_color(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_pkg_status", lambda _distribution, _module: "missing")
+    monkeypatch.setattr(cli, "_safe_list_plugins", lambda: ([], None))
+
+    assert main(["--color", "always", "doctor", "--json"]) == 0
+
+    output = capsys.readouterr().out
+    assert "\x1b[" not in output
+    assert json.loads(output)["version"] == cli.LUN_VERSION
+
+
+def test_plugins_card_view_lists_plugin_fields(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli,
+        "_safe_list_plugins",
+        lambda: ([{
+            "name": "example",
+            "version": "1.2.3",
+            "kind": "entry_point",
+            "source": "example-package",
+            "installed": True,
+        }], None),
+    )
+
+    assert main(["plugins", "--card"]) == 0
+
+    output = capsys.readouterr().out
+    assert "example v1.2.3" in output
+    assert "entry_point" in output
+    assert "example-package" in output
+
+
 def test_create_bot_scaffolds(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 

@@ -28,6 +28,17 @@ from typing import Any, Callable
 _DOTENV_ESCAPE_RE = re.compile(r'\\([nrt"\\])')
 _DOTENV_ESCAPE_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 _IMPORT_DIR: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_lun_import_dir", default=None)
+_COLOR_MODE: contextvars.ContextVar[str] = contextvars.ContextVar("lun_color_mode", default="auto")
+
+
+def _set_color_mode(mode: str) -> contextvars.Token[str]:
+    if mode not in {"auto", "always", "never"}:
+        raise ValueError(f"Unsupported color mode: {mode}")
+    return _COLOR_MODE.set(mode)
+
+
+def _reset_color_mode(token: contextvars.Token[str]) -> None:
+    _COLOR_MODE.reset(token)
 
 
 def _load_dotenv_fallback(env_path: Path) -> None:
@@ -1571,8 +1582,15 @@ _TERM_COLORS = {
 
 def _ansi_supported(stream: Any = None) -> bool:
     stream = sys.stdout if stream is None else stream
+    mode = _COLOR_MODE.get()
+    if mode == "never":
+        return False
+    if mode == "always":
+        return True
     if os.getenv("NO_COLOR") is not None or os.getenv("TERM", "").lower() == "dumb":
         return False
+    if os.getenv("FORCE_COLOR") not in (None, "", "0"):
+        return True
     if not getattr(stream, "isatty", lambda: False)():
         return False
     if os.name == "nt":

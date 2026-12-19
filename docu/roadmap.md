@@ -1,6 +1,6 @@
 # Development Roadmap
 
-This document proposes a development sequence for Lun after `2.4.0`.
+This document proposes a development sequence for Lun after `2.5.0`.
 It is a planning document, not a release commitment. New language behavior should
 not be described as available until the interpreter and transpiler implement it
 consistently and the relevant tests pass.
