@@ -253,6 +253,197 @@ TEMPLATES = {
     "script": SCRIPT_TEMPLATE,
 }
 
+SCAFFOLDS: dict[str, dict[str, str]] = {
+    "web": {
+        "server.lun": r"""use web
+use fs
+
+on web.get("/") (req, res) {
+    res.html(fs.read_text("public/index.html"))
+}
+
+web.static("/assets", "./public/assets")
+
+print("[lun] Web app running at http://127.0.0.1:8080")
+web.start(8080)
+""",
+        "public/index.html": """<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+  <title>Lun Web App</title>
+  <link rel=\"stylesheet\" href=\"/assets/styles.css\">
+</head>
+<body>
+  <main class=\"app\">
+    <h1>Lun Web App</h1>
+    <p>Designed and generated with Lun.</p>
+  </main>
+  <script src=\"/assets/app.js\"></script>
+</body>
+</html>
+""",
+        "public/assets/styles.css": """* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; }
+.app { max-width: 800px; margin: 20vh auto 0; padding: 2rem; text-align: center; }
+""",
+        "public/assets/app.js": """console.log("Lun web app ready");\n""",
+    },
+    "app": {
+        "server.lun": r"""use web
+use fs
+
+on web.get("/") (req, res) {
+    res.html(fs.read_text("public/index.html"))
+}
+
+web.static("/assets", "./public/assets")
+
+print("[lun] Web application running at http://127.0.0.1:8080")
+web.start(8080)
+""",
+        "public/index.html": """<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"utf-8\">
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+  <meta name=\"theme-color\" content=\"#111827\">
+  <link rel=\"manifest\" href=\"/assets/manifest.json\">
+  <link rel=\"stylesheet\" href=\"/assets/styles.css\">
+  <title>Lun Application</title>
+</head>
+<body>
+  <main id=\"app\"></main>
+  <script src=\"/assets/app.js\"></script>
+</body>
+</html>
+""",
+        "public/assets/styles.css": """* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: #111827; color: #f9fafb; }
+#app { max-width: 960px; margin: 10vh auto; padding: 2rem; }
+""",
+        "public/assets/app.js": """const app = document.querySelector("#app");
+app.innerHTML = "<h1>Lun Application</h1><p>Web App foundation ready.</p>";
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/assets/sw.js");
+""",
+        "public/assets/manifest.json": """{
+  "name": "Lun Application",
+  "short_name": "Lun App",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111827",
+  "theme_color": "#111827"
+}
+""",
+        "public/assets/sw.js": """const cacheName = "lun-app-v1";
+self.addEventListener("install", event => event.waitUntil(caches.open(cacheName)));
+self.addEventListener("fetch", event => event.respondWith(caches.match(event.request).then(result => result || fetch(event.request))));
+""",
+    },
+    "gateway": {
+        "gateway.lun": r"""use web
+use http
+use json
+
+fn proxy(req, res) {
+    let upstream = env("UPSTREAM_URL")
+    let result = http.get(upstream + req.path)
+    res.status(result.status).json(result.json)
+}
+
+on web.get("/health") (req, res) {
+    res.json({ status: "ok", service: "lun-gateway" })
+}
+
+on web.get("/proxy/*") (req, res) {
+    proxy(req, res)
+}
+
+print("[lun] API Gateway running at http://127.0.0.1:8080")
+web.start(8080)
+""",
+        ".env.example": "UPSTREAM_URL=https://api.example.com\nGATEWAY_API_KEY=\n",
+    },
+    "discord": {
+        "bot.lun": STARTER_BOT,
+        ".env.example": "DISCORD_TOKEN=\nDEV_GUILD_ID=\n",
+    },
+    "telegram": {
+        "bot.lun": r"""use web
+use http
+
+const token = env("TELEGRAM_BOT_TOKEN")
+const api = "https://api.telegram.org/bot" + token
+
+on web.post("/telegram/webhook") (req, res) {
+    let update = req.json()
+    let message = update.message
+    if (message != null) {
+        http.post(api + "/sendMessage", {
+            chat_id: message.chat.id,
+            text: "Hello from Lun!"
+        })
+    }
+    res.json({ ok: true })
+}
+
+print("[lun] Telegram webhook ready at /telegram/webhook")
+web.start(8080)
+""",
+        ".env.example": "TELEGRAM_BOT_TOKEN=\n",
+    },
+    "slack": {
+        "bot.lun": r"""use web
+
+on web.post("/slack/events") (req, res) {
+    let event = req.json()
+    if (event.type == "url_verification") {
+        res.json({ challenge: event.challenge })
+    } else {
+        res.json({ ok: true })
+    }
+}
+
+print("[lun] Slack events endpoint ready at /slack/events")
+web.start(8080)
+""",
+        ".env.example": "SLACK_BOT_TOKEN=\nSLACK_SIGNING_SECRET=\n",
+    },
+    "line": {
+        "bot.lun": r"""use web
+use http
+
+const channel_token = env("LINE_CHANNEL_TOKEN")
+
+on web.post("/line/webhook") (req, res) {
+    let body = req.json()
+    res.json({ ok: true })
+}
+
+print("[lun] LINE webhook ready at /line/webhook")
+web.start(8080)
+""",
+        ".env.example": "LINE_CHANNEL_TOKEN=\nLINE_CHANNEL_SECRET=\n",
+    },
+    "lavalink": {
+        "bot.lun": r"""use http
+
+const lavalink = "http://" + env("LAVALINK_HOST") + ":" + env("LAVALINK_PORT")
+const password = env("LAVALINK_PASSWORD")
+
+fn track(query) {
+    return http.get(lavalink + "/loadtracks?identifier=" + query, {
+        Authorization: password
+    })
+}
+
+print(track("ytsearch:lun"))
+""",
+        ".env.example": "LAVALINK_HOST=127.0.0.1\nLAVALINK_PORT=2333\nLAVALINK_PASSWORD=lavalink\n",
+    },
+}
+
 
 # ---------- Small IO & Output Helpers ----------
 def _err(msg: str) -> None:
@@ -937,6 +1128,30 @@ def _cmd_upgrade(args: argparse.Namespace) -> int:
 
 
 # ---------- Subcommand Handlers ----------
+def _cmd_create(args: argparse.Namespace) -> int:
+    scaffold = SCAFFOLDS.get(args.kind)
+    if scaffold is None:
+        _err(f"Unknown scaffold type: {args.kind}")
+        return 2
+
+    target = Path(args.directory)
+    if target.exists() and not args.force:
+        _err(f"{target} already exists (use --force to overwrite generated files).")
+        return 1
+
+    for relative, content in scaffold.items():
+        path = target / relative
+        if path.exists() and not args.force:
+            print(f"[lun] {path} already exists (skipped).")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_text_atomic(path, content)
+        print(f"[lun] Created {path}")
+
+    print(f"[lun] Created {args.kind} scaffold: {target}")
+    return 0
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.file)
     if target.exists() and not args.force:
@@ -1144,6 +1359,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
+    p_create = sub.add_parser("create", help="Create a web, app, API, bot, or Lavalink scaffold")
+    p_create.add_argument("kind", choices=tuple(SCAFFOLDS), help="Project scaffold type")
+    p_create.add_argument("directory", nargs="?", default="lun-project", help="Destination directory")
+    p_create.add_argument("--force", action="store_true", help="Overwrite existing generated files")
+
     p_init = sub.add_parser("init", help="Create a starter .lun file")
     p_init.add_argument("file", nargs="?", default="bot.lun", help="Destination path (default: bot.lun)")
     p_init.add_argument("--template", choices=tuple(TEMPLATES), default="bot", help="Starter template")
@@ -1211,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     handlers = {
+        "create": _cmd_create,
         "init": _cmd_init,
         "run": _cmd_run,
         "check": _cmd_check,

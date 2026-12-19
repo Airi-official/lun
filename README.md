@@ -497,6 +497,7 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 | Command | Usage & Key Flags |
 |---|---|
 | `lun -v` / `--version` | Show version (`lun v2.4.0`) |
+| `lun create <kind> [directory]` | Create a project scaffold (`web\|app\|gateway\|discord\|telegram\|slack\|line\|lavalink`, `--force`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
 | `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
@@ -507,6 +508,27 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 | `lun doctor` | Inspect Python, SQLite, packages, LayoutView V2, plugins, and `.env` (`--json`) |
 | `lun plugins` | List installed and project-locked plugins (`--json`) |
 | `lun upgrade` | Upgrade Lun and project-locked plugins (`--self-only`, `--plugins-only`) |
+
+### Platform Scaffolds
+
+Create a runnable foundation for web, PWA-style applications, API gateways,
+Discord, Telegram, Slack, LINE, or Lavalink:
+
+```bash
+lun create web my-site
+lun create app my-app
+lun create gateway my-api
+lun create discord my-discord-bot
+lun create telegram my-telegram-bot
+lun create slack my-slack-bot
+lun create line my-line-bot
+lun create lavalink my-music-bot
+```
+
+Scaffolds generate `.lun` entry files and starter assets such as HTML, CSS,
+JavaScript, PWA manifest/service worker files, and `.env.example` credentials.
+They are starting points and require platform credentials or upstream services
+before they can connect externally.
 
 ### Check & Format Examples
 

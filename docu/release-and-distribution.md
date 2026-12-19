@@ -98,6 +98,15 @@ fn sync_for_guild(client, server) {
 }
 ```
 
+## Platform Scaffold Status
+
+`lun create` provides local starting projects for web, app, gateway, Discord,
+Telegram, Slack, LINE, and Lavalink use cases. Scaffolds use the existing
+`web`, `http`, Discord, filesystem, and environment facilities; they do not
+claim hosted deployment or imply that external credentials are available.
+Live platform integrations require provider credentials and webhook or
+application configuration outside the Lun runtime.
+
 ## Project Plugin Management
 
 When `use <plugin_name>` names an unavailable module, Lun installs the
