@@ -2,13 +2,13 @@
 
 ## Canonical Version
 
-The canonical stable release version is `2.4.0`, defined once in
+The canonical version for the next stable release is `2.5.0`, defined once in
 `src/lun/__init__.py`. Hatch reads it through `pyproject.toml`, and the CLI
 imports the same value. The Python distribution, import package, and command
 are named `lun`. The npm launcher remains `lun-lang` because the npm name
 `lun` is already registered by another publisher.
 
-`2.4.0` is valid for both PEP 440 and npm SemVer.
+`2.5.0` is valid for both PEP 440 and npm SemVer.
 
 The stable 2.x line follows Semantic Versioning: compatible `.lun`, CLI, and
 plugin API additions use minor releases; compatible fixes use patch releases;
@@ -45,7 +45,7 @@ Build a local Termux-compatible package with:
 
 ```sh
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun_2.4.0_all.deb
+apt install ./packaging/termux/dist/lun_2.5.0_all.deb
 ```
 
 The script builds a `.deb`; it does not publish an APT repository. `pkg install

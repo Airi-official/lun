@@ -1,6 +1,16 @@
 # Update Notes
 
-## Unreleased
+## 2.5.0 (Unreleased)
+
+### CLI experience
+
+- Added consistent terminal color control with `--color auto|always|never`,
+  while respecting `NO_COLOR` and `FORCE_COLOR`.
+- Added opt-in card dashboards for `lun doctor --card` and
+  `lun plugins --card`, preserving their existing text and JSON formats.
+- Promoted Lun to stable SemVer `2.5.0` across Python, npm, Termux metadata,
+  tests, and current documentation. This version is prepared locally and is
+  not yet published.
 
 ### Polyglot scripts and project starters
 

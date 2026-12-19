@@ -1,6 +1,6 @@
 # lun
 
-**Lun scripting language (`v2.4.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The core runtime has no third-party runtime dependencies; optional integrations and plugins can be installed when needed.
+**Lun scripting language (`v2.5.0`)** — An async scripting language designed for Discord bots (with Components V2 support), automation, and CLI tooling. The core runtime has no third-party runtime dependencies; optional integrations and plugins can be installed when needed.
 
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
@@ -96,7 +96,7 @@ lun --version
 
 Set `LUN_PYTHON` if Python is installed under a non-default executable path.
 The Python distribution is `lun`; the separately published npm launcher
-remains `lun-lang`. Both target version `2.4.0`.
+remains `lun-lang`. Both target version `2.5.0`.
 
 ### Termux package
 
@@ -104,7 +104,7 @@ Build a local `.deb` package on Termux or a Linux host with `dpkg-deb`:
 
 ```bash
 bash packaging/termux/build.sh
-apt install ./packaging/termux/dist/lun_2.4.0_all.deb
+apt install ./packaging/termux/dist/lun_2.5.0_all.deb
 ```
 
 The `.deb` includes the Python runtime source and depends on Termux's `python`
@@ -495,9 +495,13 @@ if (token == null || token == "") {
 
 All errors and warnings are written to `stderr` so they never corrupt piped or redirected `stdout` output.
 
+Use the global `--color auto|always|never` option before or after a command.
+`auto` is the default and respects terminal capability, `NO_COLOR`, and
+`FORCE_COLOR`.
+
 | Command | Usage & Key Flags |
 |---|---|
-| `lun -v` / `--version` | Show version (`lun v2.4.0`) |
+| `lun -v` / `--version` | Show version (`lun v2.5.0`) |
 | `lun create <kind> [directory]` | Create a project scaffold (`web\|app\|gateway\|discord\|telegram\|slack\|line\|lavalink\|node\|go\|csharp\|cpp\|automation\|blockchain`, `--force`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
@@ -506,9 +510,13 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 | `lun fmt <file>` | Format `.lun` source (`-w`/`--write`, `-o PATH`, `--check`, `--diff`, `--force`, `--no-verify`) |
 | `lun eval "<code>"` | Execute a quick inline `.lun` snippet, e.g. `lun eval "2 ** 3 ** 2"` |
 | `lun repl` | Launch interactive REPL (commands: `:help`, `:vars`, `:load <file>`, `:cancel`, `:reset`, `:exit` / `exit`) |
-| `lun doctor` | Inspect Python, SQLite, packages, LayoutView V2, plugins, and `.env` (`--json`) |
-| `lun plugins` | List installed and project-locked plugins (`--json`) |
+| `lun doctor` | Inspect Python, SQLite, packages, LayoutView V2, plugins, and `.env` (`--json`, `--card`) |
+| `lun plugins` | List installed and project-locked plugins (`--json`, `--card`) |
 | `lun upgrade` | Upgrade Lun and project-locked plugins (`--self-only`, `--plugins-only`) |
+
+Use `lun doctor --card` or `lun plugins --card` for bordered terminal cards.
+The existing text output remains the default; `--json` remains available for
+scripts and CI.
 
 ### Platform Scaffolds
 
@@ -690,8 +698,8 @@ entry-point builder. Ordinary Python libraries are not automatically treated
 as Lun plugins. `LUN_NO_AUTO_INSTALL=1` disables installation during script
 execution. Plugin auto-installation requires pip 22.2 or newer for hashed
 installation reports. Plugins execute in the Lun process and are not
-sandboxed. npm packages are not Python plugins in 2.4.0; a Node-to-Lun bridge
-is a separately planned feature.
+sandboxed. npm packages are not Python plugins; use `polyglot.run()` for
+project-local Node.js and other supported language processes over JSON stdio.
 
 For local development, install the plugin (`pip install -e .`), verify it with
 `lun plugins`, and import it from `.lun`:
