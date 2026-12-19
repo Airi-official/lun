@@ -21,6 +21,7 @@
 - [Quick Start](#quick-start)
 - [.env Configuration and Security](#env-configuration-and-security)
 - [Language Guide](#language-guide)
+- [Lun User and Developer Guideline](docu/guideline.md)
 - [Thai Learning Guide](docu/learning-guide-th.md)
 - [Built-in Globals and Methods](#built-in-globals-and-methods)
 - [Standard Library Modules](#standard-library-modules)
