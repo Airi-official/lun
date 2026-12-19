@@ -1,0 +1,3 @@
+use "./greeting.lun" as greeting
+
+print(greeting.hello("World"))

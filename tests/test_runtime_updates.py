@@ -164,3 +164,63 @@ def test_keyword_calls_transpile_and_format_consistently():
 
     formatted = to_pretty_lun(source)
     assert "build(b = 5, a = 3)" in formatted
+
+
+def test_polyglot_runs_json_stdio_without_shell(tmp_path, monkeypatch):
+    from lun import core
+
+    script = tmp_path / "worker.mjs"
+    script.write_text("process", encoding="utf-8")
+    calls = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self, payload):
+            calls["input"] = payload
+            return b'{"message":"Hello Lun"}', b""
+
+    async def fake_create_subprocess_exec(*argv, **kwargs):
+        calls["argv"] = argv
+        calls["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(core.shutil, "which", lambda executable: f"/tools/{executable}")
+    monkeypatch.setattr(core.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    async def run():
+        interp = Interpreter(base_dir=tmp_path)
+        await interp.run(
+            'use polyglot\n'
+            'let reply = polyglot.run("node", "worker.mjs", { name: "Lun" })'
+        )
+        return interp.globals.get("reply")
+
+    reply = asyncio.run(run())
+    assert json.loads(reply["stdout"]) == {"message": "Hello Lun"}
+    assert reply["stderr"] == ""
+    assert reply["exit_code"] == 0
+    assert calls["argv"] == ("/tools/node", str(script))
+    assert json.loads(calls["input"]) == {"name": "Lun"}
+    assert calls["kwargs"]["cwd"] == str(tmp_path)
+    assert "shell" not in calls["kwargs"]
+
+
+def test_polyglot_rejects_paths_outside_project(tmp_path):
+    async def run():
+        interp = Interpreter(base_dir=tmp_path)
+        await interp.run('use polyglot\npolyglot.run("node", "../outside.mjs")')
+
+    with pytest.raises(LunRuntimeError, match="inside the project"):
+        asyncio.run(run())
+
+
+def test_crypto_sha256_is_available_to_lun():
+    async def run():
+        interp = Interpreter()
+        await interp.run('use crypto\nlet digest = crypto.sha256("hello")')
+        assert interp.globals.get("digest") == (
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        )
+
+    asyncio.run(run())
