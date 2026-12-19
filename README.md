@@ -5,8 +5,10 @@
 - **Repository:** https://github.com/Airi-official/lun
 - **Issues / Bug Reports:** https://github.com/Airi-official/lun/issues
 - **Python Required:** `>= 3.10` (supports 3.10 – 3.14)
-- **Author & Copyright:** **Sairi(N)**
+- **Author & Copyright:** **Sairi(N)** (ต้นกล้า)
+- **Develop and expand domestically.:** **Thailand**
 - **License:** See [LICENSE](LICENSE)
+- **Discord Server Support:** SOON
 
 ---
 
