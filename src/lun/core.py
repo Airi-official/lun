@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import hashlib
 import inspect
 import json
 import math
@@ -10,6 +11,7 @@ import mimetypes
 import os
 import random
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -1189,6 +1191,137 @@ def _build_json_module(_interp: Interpreter) -> dict[str, Any]:
     }
 
 
+def _build_crypto_module(_interp: Interpreter) -> dict[str, Any]:
+    return {
+        "sha256": lambda value: hashlib.sha256(lun_to_str(value).encode("utf-8")).hexdigest(),
+    }
+
+
+def _build_polyglot_module(interp: Interpreter) -> dict[str, Any]:
+    runtime_suffixes = {
+        "node": {".js", ".mjs", ".cjs"},
+        "go": {".go"},
+        "dotnet": {".csproj"},
+        "cpp": {".cpp", ".cc", ".cxx"},
+    }
+
+    def _script_path(runtime: str, script: str) -> Path:
+        if runtime not in runtime_suffixes:
+            raise LunRuntimeError(
+                f"Unsupported runtime {runtime!r}; expected one of {', '.join(runtime_suffixes)}.",
+                "ValueError",
+            )
+        path = Path(script)
+        resolved = (path if path.is_absolute() else interp.base_dir / path).resolve()
+        root = interp.base_dir.resolve()
+        if not resolved.is_relative_to(root):
+            raise LunRuntimeError("Polyglot scripts must stay inside the project directory.", "ValueError")
+        if resolved.suffix.lower() not in runtime_suffixes[runtime]:
+            raise LunRuntimeError(
+                f"Runtime {runtime!r} does not support script file {resolved.name!r}.",
+                "ValueError",
+            )
+        if not resolved.is_file():
+            raise LunRuntimeError(f"Polyglot script not found: {resolved}", "FileNotFoundError")
+        return resolved
+
+    async def _run_process(
+        argv: list[str],
+        cwd: Path,
+        input_data: Any,
+        timeout: float,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        stdin = b"" if input_data is None else json.dumps(input_data, ensure_ascii=False).encode("utf-8")
+        process_env = os.environ.copy()
+        if env:
+            process_env.update(env)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(cwd),
+                env=process_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout=timeout)
+        except FileNotFoundError as exc:
+            raise LunRuntimeError(f"Required runtime executable not found: {argv[0]}", "RuntimeError") from exc
+        except asyncio.TimeoutError as exc:
+            if "process" in locals() and process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise LunRuntimeError(f"Polyglot process exceeded {timeout:g}s timeout.", "TimeoutError") from exc
+        except OSError as exc:
+            raise LunRuntimeError(f"Could not start polyglot process: {exc}", "RuntimeError") from exc
+
+        result = {
+            "stdout": stdout.decode("utf-8", errors="replace"),
+            "stderr": stderr.decode("utf-8", errors="replace"),
+            "exit_code": process.returncode,
+        }
+        if process.returncode != 0:
+            detail = result["stderr"].strip() or result["stdout"].strip() or "no output"
+            raise LunRuntimeError(
+                f"Polyglot process exited with status {process.returncode}: {detail}",
+                "ProcessError",
+            )
+        return result
+
+    async def _run(
+        runtime: str,
+        script: str,
+        input_data: Any = None,
+        timeout: float = 30,
+    ) -> dict[str, Any]:
+        runtime = str(runtime).lower()
+        target = _script_path(runtime, str(script))
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise LunRuntimeError("Polyglot timeout must be a number.", "TypeError") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0 or timeout_value > 300:
+            raise LunRuntimeError("Polyglot timeout must be greater than 0 and at most 300 seconds.", "ValueError")
+
+        if runtime == "dotnet":
+            executable = shutil.which("dotnet")
+            if executable is None:
+                raise LunRuntimeError("The .NET SDK is required to run C# projects.", "RuntimeError")
+            argv = [executable, "run", "--project", str(target), "--no-launch-profile"]
+            process_env = {"DOTNET_ROLL_FORWARD": "Major"}
+        elif runtime == "go":
+            executable = shutil.which("go")
+            if executable is None:
+                raise LunRuntimeError("The Go toolchain is required to run Go scripts.", "RuntimeError")
+            argv = [executable, "run", str(target)]
+            process_env = None
+        elif runtime == "node":
+            executable = shutil.which("node")
+            if executable is None:
+                raise LunRuntimeError("Node.js is required to run JavaScript scripts.", "RuntimeError")
+            argv = [executable, str(target)]
+            process_env = None
+        else:
+            compiler = shutil.which("c++") or shutil.which("g++")
+            if compiler is None:
+                raise LunRuntimeError("A C++ compiler (c++ or g++) is required to run C++ scripts.", "RuntimeError")
+            with tempfile.TemporaryDirectory(prefix="lun-cpp-") as build_dir:
+                binary = Path(build_dir) / ("program.exe" if os.name == "nt" else "program")
+                compile_result = await _run_process(
+                    [compiler, "-std=c++17", str(target), "-o", str(binary)],
+                    interp.base_dir,
+                    None,
+                    timeout_value,
+                )
+                if compile_result["exit_code"] != 0:
+                    return compile_result
+                return await _run_process([str(binary)], interp.base_dir, input_data, timeout_value)
+        return await _run_process(argv, interp.base_dir, input_data, timeout_value, process_env)
+
+    return {"run": _run}
+
+
 def _build_regex_module(_interp: Interpreter) -> dict[str, Any]:
     def _compile(pattern: str) -> re.Pattern[str]:
         try:
@@ -2270,9 +2403,11 @@ class Interpreter:
             "math": _build_math_module,
             "time": _build_time_module,
             "json": _build_json_module,
+            "crypto": _build_crypto_module,
             "regex": _build_regex_module,
             "fs": _build_fs_module,
             "http": _build_http_module,
+            "polyglot": _build_polyglot_module,
             "term": _build_term_module,
             "web": _build_web_module,
             "store": _build_store_module,

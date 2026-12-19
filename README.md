@@ -43,6 +43,7 @@
   - `sqlite` — Async SQLite wrapper with WAL mode (plus fallback), foreign keys, and `transaction()` support.
 - **Full CLI and Static Checker:** Includes `--watch` hot-reload, static linting for common errors/warnings (`const` reassignment, `return` outside functions, hardcoded tokens), an interactive REPL, a formatter, and `lun doctor`.
 - **Project Plugin Manager:** `use plugin_name` can install a matching Python Lun plugin automatically, lock package hashes in `lun.lock`, and cache files per project. Use `lun plugins` to inspect plugins and `lun upgrade` to update them.
+- **Polyglot Runtime:** Call Node.js, Go, C#, and C++17 programs through `polyglot.run()` using project-local scripts and JSON stdin/stdout.
 - **Built-in Transpiler:** Compile `.lun` scripts into standalone or embeddable (`--no-standalone`) **Async Python (`.py`)**, export **AST JSON**, and format `.lun` source code.
 
 ---
@@ -497,7 +498,7 @@ All errors and warnings are written to `stderr` so they never corrupt piped or r
 | Command | Usage & Key Flags |
 |---|---|
 | `lun -v` / `--version` | Show version (`lun v2.4.0`) |
-| `lun create <kind> [directory]` | Create a project scaffold (`web\|app\|gateway\|discord\|telegram\|slack\|line\|lavalink`, `--force`) |
+| `lun create <kind> [directory]` | Create a project scaffold (`web\|app\|gateway\|discord\|telegram\|slack\|line\|lavalink\|node\|go\|csharp\|cpp\|automation\|blockchain`, `--force`) |
 | `lun init [file]` | Generate a starter file (`--template bot\|minimal\|script`, `--env`, `--force`) |
 | `lun run <file>` | Run a `.lun` file (`--watch`, `--interval SEC` min `0.1`, `--no-lint`) |
 | `lun check <file>` | Check syntax, recursive imports, and static lint (`--strict`, `--no-lint`, `--json`) |
@@ -523,12 +524,60 @@ lun create telegram my-telegram-bot
 lun create slack my-slack-bot
 lun create line my-line-bot
 lun create lavalink my-music-bot
+lun create node my-node-project
+lun create go my-go-project
+lun create csharp my-csharp-project
+lun create cpp my-cpp-project
+lun create automation my-automation
+lun create blockchain my-local-chain
 ```
 
 Scaffolds generate `.lun` entry files and starter assets such as HTML, CSS,
 JavaScript, PWA manifest/service worker files, and `.env.example` credentials.
 They are starting points and require platform credentials or upstream services
 before they can connect externally.
+
+Language scaffolds demonstrate multi-file Lun imports and calling Node.js,
+Go, C#, or C++ code over JSON stdin/stdout:
+
+```lun
+use polyglot
+let result = polyglot.run("node", "worker.mjs", { name: "World" })
+print(result.stdout)
+```
+
+`polyglot.run(runtime, file, input = null, timeout = 30)` supports `node`,
+`go`, `dotnet` (`.csproj`), and `cpp` (compiled as C++17). The child process is
+started without a shell, receives JSON input on stdin, and returns captured
+`stdout`, `stderr`, and `exit_code`. Scripts must resolve inside the Lun
+project directory; runtimes/toolchains must be installed locally. This is
+process execution: run only projects you trust.
+
+The `blockchain` scaffold is an educational hash-chain demo for local use; it
+does not implement consensus, networking, wallets, or a production blockchain.
+
+### Hello World and Multiple Files
+
+```lun
+// hello.lun
+use "./src/greeting.lun" as greeting
+print(greeting.hello("World"))
+```
+
+```lun
+// src/greeting.lun
+fn hello(name) {
+    return `Hello, ${name}!`
+}
+```
+
+Run with `lun run hello.lun`. A local `.lun` module can contain reusable
+functions and values for a project; imports are resolved relative to the
+importing file and cached with circular-import detection.
+
+The repository includes runnable examples: `lun run examples/hello_world.lun`,
+`lun run examples/multi_file.lun`, and (with Node.js installed)
+`lun run examples/polyglot_node.lun`.
 
 ### Check & Format Examples
 

@@ -239,6 +239,8 @@ if (token == null || token == "") {
 SCRIPT_TEMPLATE = r"""use math
 use time
 
+print("Hello, World!")
+
 fn greet(name) {
     return `Hello, ${name}! (UTC ${time.iso().slice(0, 19).replace("T", " ")})`
 }
@@ -441,6 +443,149 @@ fn track(query) {
 print(track("ytsearch:lun"))
 """,
         ".env.example": "LAVALINK_HOST=127.0.0.1\nLAVALINK_PORT=2333\nLAVALINK_PASSWORD=lavalink\n",
+    },
+    "node": {
+        "main.lun": r"""use polyglot
+use "./src/greeting.lun" as greeting
+
+print(greeting.hello("World"))
+let result = polyglot.run("node", "worker.mjs", { name: "World" })
+print(result.stdout)
+""",
+        "src/greeting.lun": 'fn hello(name) {\n    return "Hello, " + name + "!"\n}\n',
+        "worker.mjs": """import { stdin, stdout } from "node:process";
+let input = "";
+for await (const chunk of stdin) input += chunk;
+const request = input ? JSON.parse(input) : {};
+stdout.write(JSON.stringify({ message: `Hello, ${request.name ?? "World"} from Node.js!` }));
+""",
+        "README.md": "Run with `lun run main.lun`. Requires Node.js. The worker exchanges one JSON value over stdin/stdout.\n",
+    },
+    "go": {
+        "main.lun": r"""use polyglot
+use "./src/greeting.lun" as greeting
+
+print(greeting.hello("World"))
+let result = polyglot.run("go", "worker.go", { name: "World" })
+print(result.stdout)
+""",
+        "src/greeting.lun": 'fn hello(name) {\n    return "Hello, " + name + "!"\n}\n',
+        "worker.go": """package main
+
+import (
+    "encoding/json"
+    "os"
+)
+
+func main() {
+    var request struct { Name string `json:"name"` }
+    _ = json.NewDecoder(os.Stdin).Decode(&request)
+    if request.Name == "" { request.Name = "World" }
+    _ = json.NewEncoder(os.Stdout).Encode(map[string]string{"message": "Hello, " + request.Name + " from Go!"})
+}
+""",
+        "README.md": "Run with `lun run main.lun`. Requires Go. The worker exchanges JSON over stdin/stdout.\n",
+    },
+    "csharp": {
+        "main.lun": r"""use polyglot
+use "./src/greeting.lun" as greeting
+
+print(greeting.hello("World"))
+let result = polyglot.run("dotnet", "Worker/Worker.csproj", { name: "World" })
+print(result.stdout)
+""",
+        "src/greeting.lun": 'fn hello(name) {\n    return "Hello, " + name + "!"\n}\n',
+        "Worker/Worker.csproj": """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+""",
+        "Worker/Program.cs": """using System.Text.Json;
+
+var request = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(Console.OpenStandardInput());
+var name = request?.GetValueOrDefault("name") ?? "World";
+Console.Write(JsonSerializer.Serialize(new { message = $"Hello, {name} from C#!" }));
+""",
+        "README.md": "Run with `lun run main.lun`. Requires the .NET SDK/runtime; the starter targets .NET 8. The worker exchanges JSON over stdin/stdout.\n",
+    },
+    "cpp": {
+        "main.lun": r"""use polyglot
+use "./src/greeting.lun" as greeting
+
+print(greeting.hello("World"))
+let result = polyglot.run("cpp", "worker.cpp", { name: "World" })
+print(result.stdout)
+""",
+        "src/greeting.lun": 'fn hello(name) {\n    return "Hello, " + name + "!"\n}\n',
+        "worker.cpp": """#include <iostream>
+#include <string>
+
+int main() {
+    std::string input;
+    std::getline(std::cin, input);
+    std::cout << input;
+    return 0;
+}
+""",
+        "README.md": "Run with `lun run main.lun`. Requires a C++17 compiler (`c++` or `g++`). The starter worker echoes JSON over stdin/stdout.\n",
+    },
+    "automation": {
+        "automation.lun": r"""use http
+use time
+use fs
+use json
+
+const endpoint = env("AUTOMATION_URL")
+const response = http.get(endpoint, timeout = 15)
+fs.write("last-run.json", json.stringify({
+    timestamp: time.iso(),
+    status: response.status,
+    ok: response.ok
+}))
+
+print(`Automation finished with HTTP ${response.status}`)
+""",
+        ".env.example": "AUTOMATION_URL=https://example.com/health\n",
+        "README.md": "Run explicitly with `lun run automation.lun`. Schedule it with your operating system scheduler only after reviewing the script and setting `.env`; Lun does not install a background service.\n",
+    },
+    "blockchain": {
+        "chain.lun": r"""use crypto
+use json
+
+let chain = [{ index: 0, previous_hash: "0", data: "genesis" }]
+
+fn block_hash(block) {
+    return crypto.sha256(json.stringify(block))
+}
+
+fn add_block(data) {
+    let previous = chain[chain.length - 1]
+    let block = {
+        index: previous.index + 1,
+        previous_hash: block_hash(previous),
+        data: data
+    }
+    chain.push(block)
+    return block_hash(block)
+}
+
+fn verify_chain() {
+    for i in range(1, chain.length) {
+        if (chain[i].previous_hash != block_hash(chain[i - 1])) {
+            return false
+        }
+    }
+    return true
+}
+
+print(add_block({ message: "Hello, local chain!" }))
+print(`Valid local demo chain: ${verify_chain()}`)
+""",
+        "README.md": "Educational, single-process hash-chain demo only. It has no consensus, peers, wallet, token, mining security, or production guarantees. Run locally with `lun run chain.lun`; do not use it to store value or make financial decisions.\n",
     },
 }
 

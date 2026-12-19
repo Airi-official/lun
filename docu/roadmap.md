@@ -21,10 +21,10 @@ of large modules:
 - `plugin.py` handles plugin discovery and registration as well as attaching,
   detaching, and reloading scripts on an existing Discord bot.
 
-The repository currently has 30 pytest tests covering packaging, CLI, runtime,
-`web`, and `term`. The update notes record 11 outstanding Ruff findings in
-existing source areas; re-run Ruff on the current checkout before treating that
-count as a live baseline.
+The repository currently has 51 pytest tests covering packaging, CLI, runtime,
+`web`, `term`, polyglot execution, and project scaffolds. The current full Ruff
+check reports 11 findings in existing source areas; re-run Ruff after changes
+before treating that count as a live baseline.
 
 ## Priorities
 
@@ -149,6 +149,16 @@ release.
 
 ### Near-term
 
+- Stabilize the polyglot JSON-stdio contract and add optional-runtime CI smoke
+  jobs for Node.js, Go, .NET, and C++ on supported runners.
+- Add project-level language toolchain checks and clearer diagnostics for
+  missing or incompatible SDK versions.
+- Add reusable automation manifests with explicit triggers, environment
+  requirements, dry-run support, and safe secret handling; do not install
+  background schedulers implicitly.
+- Expand the local blockchain learning example with deterministic tests and
+  explain why consensus, networking, signatures, and production security are
+  out of scope for the demo.
 - Add `lun create` platform foundations for web, app, gateway, bot, and music
   service integrations. Extend each scaffold behind typed adapters instead of
   adding platform-specific monolithic runtime branches.

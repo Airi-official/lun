@@ -107,6 +107,12 @@ claim hosted deployment or imply that external credentials are available.
 Live platform integrations require provider credentials and webhook or
 application configuration outside the Lun runtime.
 
+The `polyglot` module can run Node.js, Go, C# project, and C++17 files with
+JSON input over stdin and captured process output. It does not invoke a shell,
+limits execution time, and requires the resolved script to stay under the
+project root. This is still arbitrary program execution: projects must be
+reviewed and trusted before running.
+
 ## Project Plugin Management
 
 When `use <plugin_name>` names an unavailable module, Lun installs the

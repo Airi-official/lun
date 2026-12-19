@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Polyglot scripts and project starters
+
+- Added `polyglot.run()` for Node.js, Go, C# project, and C++17 subprocesses
+  using JSON stdin/stdout, timeouts, captured output, and project-root path
+  checks; child processes are invoked without a shell.
+- Added `use crypto` with SHA-256 for local educational examples.
+- Added `lun create` starters for Node.js, Go, C#, C++, automation scripts, and
+  an explicitly non-production local blockchain hash-chain demonstration.
+- Added Hello World and multi-file import examples.
+- Added runnable Hello World, local-module, and Node.js bridge examples under
+  `examples/`.
+
 ### Platform foundations
 
 - Added `lun create` scaffolds for web sites, PWA-style applications, API

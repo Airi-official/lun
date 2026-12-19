@@ -1,0 +1,4 @@
+use polyglot
+
+let result = polyglot.run("node", "node_worker.mjs", { name: "World" })
+print(result.stdout)

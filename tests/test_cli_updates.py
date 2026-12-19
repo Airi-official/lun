@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 import lun.cli as cli
 from lun.cli import main
 from lun.transpiler import to_pretty_lun
@@ -123,6 +125,34 @@ def test_create_gateway_scaffold(tmp_path, monkeypatch):
     gateway = tmp_path / "my-gateway" / "gateway.lun"
     assert gateway.is_file()
     assert "service: \"lun-gateway\"" in gateway.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("kind", "main_file"),
+    [
+        ("node", "main.lun"),
+        ("go", "main.lun"),
+        ("csharp", "main.lun"),
+        ("cpp", "main.lun"),
+        ("automation", "automation.lun"),
+        ("blockchain", "chain.lun"),
+    ],
+)
+def test_create_language_and_script_scaffolds(tmp_path, monkeypatch, kind, main_file):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["create", kind, kind + "-project"]) == 0
+
+    assert (tmp_path / (kind + "-project") / main_file).is_file()
+
+
+def test_script_template_includes_hello_world(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["init", "hello.lun", "--template", "script"]) == 0
+
+    source = (tmp_path / "hello.lun").read_text(encoding="utf-8")
+    assert 'print("Hello, World!")' in source
 
 
 def test_create_bot_scaffolds(tmp_path, monkeypatch):
